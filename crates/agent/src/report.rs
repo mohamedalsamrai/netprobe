@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use netprobe_core::Record;
-use netprobe_core::model::{DirectionData, IperfData, IperfDirection, ProbeData, flag};
+use netprobe_core::model::{DirectionData, IperfData, IperfDirection, ProbeData, SpeedtestData, flag};
 use netprobe_core::stats::{mean, round2};
 use serde::Serialize;
 use time::macros::format_description;
@@ -94,6 +94,21 @@ pub fn summary_line(r: &Record) -> String {
                 pct(d.download.as_ref().and_then(|x| x.retrans_pct)),
                 pct(d.upload.as_ref().and_then(|x| x.retrans_pct)),
                 mb(d.bytes_total)
+            ),
+        },
+        ProbeData::Speedtest(d) => match (&d.error, &d.download) {
+            (Some(e), None) => format!("error: {e}"),
+            _ => format!(
+                "down {} Mbps  up {} Mbps  ping {} ms  jitter {} ms  loss {}  loaded latency {}/{} ms  {}  {}",
+                ms(d.download.map(|x| x.mbps)),
+                ms(d.upload.map(|x| x.mbps)),
+                ms(d.idle_latency_ms),
+                ms(d.idle_jitter_ms),
+                pct(d.packet_loss_pct),
+                ms(d.download.and_then(|x| x.loaded_latency_ms)),
+                ms(d.upload.and_then(|x| x.loaded_latency_ms)),
+                mb(d.bytes_total),
+                ookla_server(d)
             ),
         },
         ProbeData::TcpSystem(d) => format!("retrans {} of {} segments", pct(d.retrans_pct), d.sent_segments),
@@ -194,6 +209,34 @@ pub fn print_records(records: &[Record]) {
                     d.cpu_pct.map_or("-".into(), |c| format!("{c:.0}%"))
                 );
             }
+            ProbeData::Speedtest(d) => {
+                println!("  Ookla server {}{flags}", ookla_server(d));
+                if let Some(e) = &d.error {
+                    println!("  error: {e}");
+                }
+                if d.download.is_none() && d.upload.is_none() {
+                    continue;
+                }
+                println!(
+                    "  idle latency  {} ms · jitter {} ms · packet loss {}",
+                    ms(d.idle_latency_ms),
+                    ms(d.idle_jitter_ms),
+                    pct(d.packet_loss_pct)
+                );
+                for (name, dir) in [("download", &d.download), ("upload", &d.upload)] {
+                    if let Some(x) = dir {
+                        println!(
+                            "  {name:<12}  {:.2} Mbps · {} · {:.1} s · loaded latency {} ms (jitter {})",
+                            x.mbps,
+                            mb(x.bytes),
+                            x.duration_s,
+                            ms(x.loaded_latency_ms),
+                            ms(x.loaded_jitter_ms)
+                        );
+                    }
+                }
+                println!("  total {} in {:.1} s", mb(d.bytes_total), d.duration_s);
+            }
             ProbeData::TcpSystem(d) => {
                 println!("  retransmissions {} of {} segments in {:.0} s", pct(d.retrans_pct), d.sent_segments, d.interval_s)
             }
@@ -207,6 +250,17 @@ pub fn print_records(records: &[Record]) {
                 }
             }
         }
+    }
+}
+
+/// "Example Net, Baghdad (id 22105)".
+fn ookla_server(d: &SpeedtestData) -> String {
+    let name = [d.server_name.as_deref(), d.server_location.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(", ");
+    match (name.is_empty(), d.server_id) {
+        (false, Some(id)) => format!("{name} (id {id})"),
+        (false, None) => name,
+        (true, Some(id)) => format!("id {id}"),
+        (true, None) => "-".into(),
     }
 }
 
@@ -282,6 +336,7 @@ pub struct Status {
     pub dns: Vec<DnsRow>,
     pub connection: Vec<ConnRow>,
     pub speed: Option<SpeedRow>,
+    pub ookla: Option<OoklaRow>,
     pub speed_data_24h_mb: f64,
     pub daily_cap_mb: u64,
     pub tcp_retrans_1h_pct: Option<f64>,
@@ -355,6 +410,19 @@ pub struct ConnRow {
 }
 
 #[derive(Debug, Serialize)]
+pub struct OoklaRow {
+    pub age_s: u64,
+    pub server: String,
+    pub idle_latency_ms: Option<f64>,
+    pub idle_jitter_ms: Option<f64>,
+    pub packet_loss_pct: Option<f64>,
+    pub download_mbps: Option<f64>,
+    pub upload_mbps: Option<f64>,
+    pub flags: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct SpeedRow {
     pub age_s: u64,
     pub colo: Option<String>,
@@ -393,6 +461,7 @@ pub struct Sections {
     pub dns: Vec<DnsRow>,
     pub connection: Vec<ConnRow>,
     pub speed: Option<SpeedRow>,
+    pub ookla: Option<OoklaRow>,
     pub tcp_retrans_1h_pct: Option<f64>,
     pub heartbeat: Option<HeartbeatRow>,
     pub iperf: Option<IperfRow>,
@@ -490,6 +559,20 @@ pub fn build_status(records: &[Record], last_speed: Option<&Record>) -> Sections
         }),
         _ => None,
     });
+    let ookla = last_speed.and_then(|r| match &r.data {
+        ProbeData::Speedtest(d) => Some(OoklaRow {
+            age_s: age(r.ts).as_secs(),
+            server: ookla_server(d),
+            idle_latency_ms: d.idle_latency_ms,
+            idle_jitter_ms: d.idle_jitter_ms,
+            packet_loss_pct: d.packet_loss_pct,
+            download_mbps: d.download.map(|x| x.mbps),
+            upload_mbps: d.upload.map(|x| x.mbps),
+            flags: r.flags.clone(),
+            error: d.error.clone(),
+        }),
+        _ => None,
+    });
 
     let (sent, retrans) = records
         .iter()
@@ -524,7 +607,7 @@ pub fn build_status(records: &[Record], last_speed: Option<&Record>) -> Sections
         }),
         _ => None,
     });
-    Sections { latency, dns, connection, speed, tcp_retrans_1h_pct, heartbeat, iperf }
+    Sections { latency, dns, connection, speed, ookla, tcp_retrans_1h_pct, heartbeat, iperf }
 }
 
 pub fn print_status(s: &Status) {
@@ -598,7 +681,27 @@ pub fn print_status(s: &Status) {
         }
     }
     println!();
+    if let Some(o) = &s.ookla {
+        println!(
+            "SPEED · Ookla (last test {} ago, server {}){}",
+            human_duration(Duration::from_secs(o.age_s)),
+            o.server,
+            if o.flags.is_empty() { String::new() } else { format!("  [{}]", o.flags.join(", ")) }
+        );
+        if let Some(e) = &o.error {
+            println!("  error: {e}");
+        }
+        println!(
+            "  down {} Mbps · up {} Mbps · ping {} ms · jitter {} ms · loss {}",
+            ms(o.download_mbps),
+            ms(o.upload_mbps),
+            ms(o.idle_latency_ms),
+            ms(o.idle_jitter_ms),
+            pct(o.packet_loss_pct)
+        );
+    }
     match &s.speed {
+        None if s.ookla.is_some() => {}
         None => println!("SPEED  no speed test yet"),
         Some(sp) => {
             println!(

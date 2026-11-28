@@ -44,7 +44,7 @@ enum Cmd {
     /// Run the probes once and print the results (nothing is stored)
     Once {
         /// Probes to run, comma separated
-        #[arg(long, value_enum, value_delimiter = ',', default_value = "latency,dns,connection,throughput")]
+        #[arg(long, value_enum, value_delimiter = ',', default_value = "latency,dns,connection,speedtest")]
         probes: Vec<Probe>,
         /// Skip the speed test
         #[arg(long)]
@@ -106,7 +106,10 @@ enum Probe {
     Latency,
     Dns,
     Connection,
+    /// Cloudflare speed test
     Throughput,
+    /// Ookla Speedtest CLI
+    Speedtest,
     TcpSystem,
     Heartbeat,
     Iperf,
@@ -119,6 +122,7 @@ impl Probe {
             Probe::Dns => "dns",
             Probe::Connection => "connection",
             Probe::Throughput => "throughput",
+            Probe::Speedtest => "speedtest",
             Probe::TcpSystem => "tcp_system",
             Probe::Heartbeat => "heartbeat",
             Probe::Iperf => "iperf",
@@ -171,7 +175,7 @@ fn cmd_run(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> anyhow::Result
     let store = Store::open(&data_dir.join(paths::DB_FILE))?;
 
     runtime()?.block_on(async move {
-        let agent = Arc::new(Agent::new(cfg, identity));
+        let agent = Arc::new(Agent::new(cfg, identity).with_data_dir(data_dir.clone()));
         tracing::info!(
             version = env!("CARGO_PKG_VERSION"),
             platform = agent.platform_name(),
@@ -202,7 +206,7 @@ fn cmd_once(probes: Vec<Probe>, quick: bool, cap_mb: Option<u64>, json: bool, co
         let tcp_before = agent.platform.system_tcp_counters();
         let mut records = Vec::new();
         for p in &probes {
-            if quick && matches!(p, Probe::Throughput | Probe::Iperf) || *p == Probe::TcpSystem {
+            if quick && matches!(p, Probe::Throughput | Probe::Speedtest | Probe::Iperf) || *p == Probe::TcpSystem {
                 continue;
             }
             if !json {
@@ -218,6 +222,12 @@ fn cmd_once(probes: Vec<Probe>, quick: bool, cap_mb: Option<u64>, json: bool, co
                         eprintln!("note: this connection is metered; the speed test may use up to {} MB", cap / MB);
                     }
                     records.push(agent.run_throughput(cap).await);
+                }
+                Probe::Speedtest => {
+                    if agent.platform.is_metered() {
+                        eprintln!("note: this connection is metered; Ookla's test cannot be capped and may use a few hundred MB");
+                    }
+                    records.push(agent.run_speedtest().await);
                 }
                 Probe::TcpSystem => {}
                 Probe::Heartbeat => records.push(agent.heartbeat_record(started, Duration::ZERO).await),
@@ -270,7 +280,7 @@ fn cmd_status(json: bool, data_dir: Option<PathBuf>) -> anyhow::Result<()> {
     let (records, last_speed, used) = match &store {
         Some(s) => (
             s.query(&RecordQuery { since_ms: Some(day_ago), ..Default::default() })?,
-            s.query(&RecordQuery { probe: Some("throughput"), limit: Some(1), ..Default::default() })?.pop(),
+            s.latest_of(&["speedtest", "throughput"])?,
             s.throughput_bytes_since(day_ago)?,
         ),
         None => (Vec::new(), None, 0),
@@ -293,6 +303,7 @@ fn cmd_status(json: bool, data_dir: Option<PathBuf>) -> anyhow::Result<()> {
         dns: sections.dns,
         connection: sections.connection,
         speed: sections.speed,
+        ookla: sections.ookla,
         speed_data_24h_mb: used as f64 / MB as f64,
         daily_cap_mb: cfg.throughput.daily_cap_mb,
         tcp_retrans_1h_pct: sections.tcp_retrans_1h_pct,

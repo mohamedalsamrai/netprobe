@@ -16,7 +16,8 @@ cargo test                     # formula, storage and probe tests
 netprobe once --quick
 
 # Every probe once, with a data cap for the speed test
-netprobe once --cap-mb 50
+netprobe once --probes speedtest          # Ookla speed test only
+netprobe once --probes throughput --cap-mb 50   # Cloudflare speed test with a data cap
 netprobe once --probes latency,dns --json
 
 # Install as a service that starts at every boot (LaunchDaemon)
@@ -52,7 +53,7 @@ The service runs as a dedicated hidden account (`_netprobe`), not as root. After
 | latency (every 5 min, 50 probes at 0.2 s) | RTT, Jitter, Packet Loss | Unprivileged ICMP to 1.1.1.1, 8.8.8.8 and your own server (`"server"` = the `[iperf] server`, so its address stays out of the repo), with TCP connect timing as a fallback |
 | dns (every 5 min) | DNS Resolution Time, DNS Failure Rate | Direct queries to each resolver (a cached name plus a random name under sslip.io), plus getaddrinfo |
 | connection (every 5 min) | TCP Connect, TLS Handshake, TTFB | hyper + rustls, with each phase timed |
-| throughput (every 1 h ± 5 min) | Download/Upload Speed, Download/Upload Latency, Retransmission Rate | Cloudflare speed.cloudflare.com, 4 to 16 streams |
+| speed test (every 1 h ± 5 min) | Download/Upload Speed, Download/Upload Latency, Packet Loss | Ookla's Speedtest CLI against one fixed server (`engine = "ookla"`, the default); or Cloudflare speed.cloudflare.com with 4 to 16 streams and retransmission rates (`engine = "cloudflare"`) |
 
 - **Upload retransmissions** come from `TCP_CONNECTION_INFO` on our own sockets.
 - **Download retransmissions** come from the `server-timing: cfL4` header, where Cloudflare reports its server-side TCP counters.
@@ -89,10 +90,28 @@ sudo ufw allow 5201:5205/tcp
 
 Try it once with `netprobe once --probes iperf`. The server's own bandwidth caps the result, so it must be faster than the fastest plan you test.
 
+## Ookla speed test
+
+The scheduled speed test runs Ookla's official Speedtest CLI (`speedtest --format=json`), so every agent can measure against **the same neutral server**, not one hosted by an ISP under test. Install it and pick the server once:
+
+```sh
+brew install teamookla/speedtest/speedtest   # Ookla's CLI (not Homebrew's speedtest-cli, a different program)
+speedtest                                    # prints Ookla's licence and privacy terms; accept to continue
+speedtest -L                                 # nearby servers and their ids
+```
+
+```toml
+[ookla]
+server_id = 12345        # the same id on every agent
+accept_license = true    # you have read and accepted Ookla's terms
+```
+
+Until `accept_license = true`, each scheduled test is stored as failed with the reason. Ookla's test cannot be stopped at a byte limit, so it only starts while at least `per_test_cap_mb` of the daily budget is left. Records are stored with `probe = "speedtest"`; Cloudflare results stay `probe = "throughput"`.
+
 ## Speed test rules
 
 - Postponed on metered connections (Personal Hotspot, cellular, Low Data Mode) and on battery power, with a retry every 30 minutes.
-- Capped at 300 MB per test and 4 GB per rolling 24 hours. On a capped 4G plan set `interval_hours = 3.0` and lower `daily_cap_mb`.
+- Capped at 300 MB per test (Cloudflare; Ookla needs that much budget left before it starts) and 4 GB per rolling 24 hours. On a capped 4G plan set `interval_hours = 3.0` and lower `daily_cap_mb`.
 - Before each speed test and iperf3 test the link is watched for 10 s (`busy_check_secs`). It counts as busy when other traffic is above 10% of the last result (`busy_threshold_pct`), or above 1 Mbps when there is no earlier result. A busy speed test is postponed by 10 minutes, up to 3 times; after that it runs anyway. iperf3 is never postponed, because that would move it off its slot. In both cases a test that ran on a busy link is flagged `link_busy`, so analysis can leave it out.
 - The check sees only the agent machine's own traffic, not other devices behind the same router (a phone streaming video, for example). Use a machine dedicated to measurement, on a router with no other heavy use, and list this as a limitation in the results.
 - Never runs within 10 minutes of boot.
@@ -100,4 +119,4 @@ Try it once with `netprobe once --probes iperf`. The server's own bandwidth caps
 
 ## Privacy
 
-netprobe does not read user traffic. The network identifier is a salted hash of the gateway's MAC address. From Cloudflare's responses it keeps only the data center name (`colo`); it does not store your IP address or location. Nothing is uploaded anywhere.
+netprobe does not read user traffic. The network identifier is a salted hash of the gateway's MAC address. From Cloudflare's responses it keeps only the data center name (`colo`). From Ookla's result it keeps the numbers and the server, not the ISP name, the public IP or the result link. It does not store your IP address or location. Nothing is uploaded anywhere.

@@ -57,6 +57,7 @@ pub enum ProbeData {
     Dns(DnsData),
     Connection(ConnectionData),
     Throughput(ThroughputData),
+    Speedtest(SpeedtestData),
     TcpSystem(TcpSystemData),
     Heartbeat(HeartbeatData),
     Iperf(IperfData),
@@ -69,6 +70,7 @@ impl ProbeData {
             ProbeData::Dns(_) => "dns",
             ProbeData::Connection(_) => "connection",
             ProbeData::Throughput(_) => "throughput",
+            ProbeData::Speedtest(_) => "speedtest",
             ProbeData::TcpSystem(_) => "tcp_system",
             ProbeData::Heartbeat(_) => "heartbeat",
             ProbeData::Iperf(_) => "iperf",
@@ -261,6 +263,55 @@ pub struct LoadedLatency {
     pub lost: u32,
 }
 
+// ---- Ookla Speedtest CLI ----
+
+/// One run of Ookla's official Speedtest CLI against a fixed server. The CLI also
+/// reports the ISP name, the public IP and a result link; those are not kept.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SpeedtestData {
+    /// Ookla server id: the same neutral server for every agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_host: Option<String>,
+    /// Latency and jitter before the transfers (Ookla's "ping").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_latency_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_jitter_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download: Option<SpeedtestDirection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<SpeedtestDirection>,
+    /// Absent when the server cannot measure it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_loss_pct: Option<f64>,
+    /// Bytes moved in both directions, for the data budget.
+    pub bytes_total: u64,
+    /// Wall time of the whole run.
+    pub duration_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct SpeedtestDirection {
+    pub mbps: f64,
+    pub bytes: u64,
+    pub duration_s: f64,
+    /// Latency while the link was loaded (Ookla's interquartile mean).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_latency_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_jitter_ms: Option<f64>,
+}
+
 // ---- System-wide TCP counters ----
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -377,6 +428,18 @@ impl Record {
                     push("up_latency_ms", ul.loaded_latency_ms.map(|l| l.median));
                     push("up_retrans_pct", ul.retrans_pct);
                 }
+            }
+            ProbeData::Speedtest(d) => {
+                push("idle_latency_ms", d.idle_latency_ms);
+                if let Some(dl) = &d.download {
+                    push("down_mbps", Some(dl.mbps));
+                    push("down_latency_ms", dl.loaded_latency_ms);
+                }
+                if let Some(ul) = &d.upload {
+                    push("up_mbps", Some(ul.mbps));
+                    push("up_latency_ms", ul.loaded_latency_ms);
+                }
+                push("packet_loss_pct", d.packet_loss_pct);
             }
             ProbeData::TcpSystem(d) => push("retrans_pct", d.retrans_pct),
             ProbeData::Heartbeat(d) => push("internet_pct", Some(if d.internet { 100.0 } else { 0.0 })),

@@ -138,11 +138,34 @@ impl Store {
         Ok(self.conn.query_row("SELECT MAX(ts_ms) FROM measurements WHERE probe = ?1", [probe], |r| r.get(0))?)
     }
 
+    /// The newest record of any of `probes` (e.g. both speed-test engines).
+    pub fn latest_of(&self, probes: &[&str]) -> anyhow::Result<Option<Record>> {
+        let mut best: Option<Record> = None;
+        for p in probes {
+            if let Some(r) = self.query(&RecordQuery { probe: Some(p), limit: Some(1), ..Default::default() })?.pop()
+                && best.as_ref().is_none_or(|b| r.ts > b.ts)
+            {
+                best = Some(r);
+            }
+        }
+        Ok(best)
+    }
+
+    pub fn last_ts_ms_of(&self, probes: &[&str]) -> anyhow::Result<Option<i64>> {
+        let mut best = None;
+        for p in probes {
+            if let Some(t) = self.last_ts_ms(p)? {
+                best = Some(best.map_or(t, |b: i64| b.max(t)));
+            }
+        }
+        Ok(best)
+    }
+
     /// Bytes used by speed tests and iperf3 since `since_ms`, for the daily data budget.
     pub fn throughput_bytes_since(&self, since_ms: i64) -> anyhow::Result<u64> {
         let total: i64 = self.conn.query_row(
             "SELECT COALESCE(SUM(json_extract(data, '$.bytes_total')), 0)
-             FROM measurements WHERE probe IN ('throughput', 'iperf') AND ts_ms >= ?1",
+             FROM measurements WHERE probe IN ('throughput', 'speedtest', 'iperf') AND ts_ms >= ?1",
             [since_ms],
             |r| r.get(0),
         )?;

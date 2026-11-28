@@ -13,6 +13,7 @@ pub struct Config {
     pub dns: DnsConfig,
     pub connection: ConnectionConfig,
     pub throughput: ThroughputConfig,
+    pub ookla: OoklaConfig,
     pub storage: StorageConfig,
     pub heartbeat: HeartbeatConfig,
     pub iperf: IperfConfig,
@@ -91,10 +92,22 @@ impl Default for ConnectionConfig {
     }
 }
 
+/// Which speed test the scheduled throughput test runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeedEngine {
+    /// Ookla's official Speedtest CLI against a fixed server (`[ookla]`).
+    #[default]
+    Ookla,
+    /// Our own client against speed.cloudflare.com (the Cloudflare keys of `[throughput]`).
+    Cloudflare,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThroughputConfig {
     pub enabled: bool,
+    pub engine: SpeedEngine,
     pub interval_hours: f64,
     /// Random offset added to every run (plus or minus) so agents don't line up.
     pub jitter_minutes: u64,
@@ -126,6 +139,7 @@ impl Default for ThroughputConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            engine: SpeedEngine::Ookla,
             interval_hours: 1.0,
             jitter_minutes: 5,
             boot_delay_minutes: 10,
@@ -145,6 +159,26 @@ impl Default for ThroughputConfig {
             busy_threshold_pct: 10.0,
             latency_target: "1.1.1.1".into(),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OoklaConfig {
+    /// Ookla's Speedtest CLI; a bare name is also looked up in Homebrew's folders.
+    pub binary: String,
+    /// The same neutral server for every agent (`speedtest -L` lists nearby ones);
+    /// 0 lets Ookla pick, which is not suitable for the campaign.
+    pub server_id: u32,
+    /// Ookla's CLI runs only once its licence and privacy terms are accepted. Read them
+    /// (running `speedtest` once prints them) and set this to true to accept them.
+    pub accept_license: bool,
+    pub timeout_secs: u64,
+}
+
+impl Default for OoklaConfig {
+    fn default() -> Self {
+        Self { binary: "speedtest".into(), server_id: 0, accept_license: false, timeout_secs: 120 }
     }
 }
 
@@ -268,6 +302,7 @@ targets = [
 
 [throughput]
 enabled = true
+engine = "ookla"         # "ookla" (Speedtest CLI, see [ookla]) or "cloudflare" (server and paths below)
 interval_hours = 1.0     # D1: hourly; use 3.0 on capped 4G plans
 jitter_minutes = 5
 boot_delay_minutes = 10
@@ -279,13 +314,19 @@ upload_chunk_mb = 10
 max_duration_secs = 10  # per direction
 initial_streams = 4
 max_streams = 16
-per_test_cap_mb = 300
+per_test_cap_mb = 300   # cloudflare stops here; ookla cannot be capped, so this is the budget it must have left
 daily_cap_mb = 4096     # rolling 24 hours; 24 hourly tests need about 2-4 GB
 skip_on_metered = true  # Personal Hotspot, cellular, Low Data Mode
 skip_on_battery = true
 busy_check_secs = 10    # watch the link this long before speed tests and iperf3
 busy_threshold_pct = 10.0  # busy = other traffic above this % of the last result; flagged link_busy
 latency_target = "1.1.1.1"
+
+[ookla]
+binary = "speedtest"    # Ookla's Speedtest CLI: brew install teamookla/speedtest/speedtest
+server_id = 0           # the same neutral server for every agent (speedtest -L); 0 = Ookla picks
+accept_license = false  # true once you have read and accepted Ookla's licence and privacy terms
+timeout_secs = 120
 
 [storage]
 raw_retention_days = 7
@@ -325,6 +366,16 @@ mod tests {
         assert_eq!(cfg.throughput.daily_cap_mb, 200);
         assert_eq!(cfg.throughput.per_test_cap_mb, 300);
         assert_eq!(cfg.latency, LatencyConfig::default());
+    }
+
+    #[test]
+    fn speed_engine_defaults_to_ookla() {
+        let cfg = Config::parse("[ookla]\nserver_id = 22105\naccept_license = true\n").unwrap();
+        assert_eq!(cfg.throughput.engine, SpeedEngine::Ookla);
+        assert_eq!((cfg.ookla.server_id, cfg.ookla.accept_license, cfg.ookla.binary.as_str()), (22105, true, "speedtest"));
+        let cf = Config::parse("[throughput]\nengine = \"cloudflare\"\n").unwrap();
+        assert_eq!(cf.throughput.engine, SpeedEngine::Cloudflare);
+        assert!(Config::parse("[throughput]\nengine = \"fast\"\n").is_err());
     }
 
     #[test]

@@ -8,4 +8,5 @@ pub mod iperf;
 pub mod latency;
 pub mod net;
 pub mod rt;
+pub mod speedtest;
 pub mod throughput;

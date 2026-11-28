@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use netprobe_core::Record;
+use netprobe_core::config::SpeedEngine;
 use netprobe_core::model::{ProbeData, flag};
 use netprobe_storage::{DAY_MS, RecordQuery, Store};
 use rand::Rng;
@@ -29,6 +30,8 @@ const BUSY_MAX_POSTPONES: u32 = 3;
 /// Background traffic threshold when there is no previous speed test to compare with.
 const BUSY_FALLBACK_MBPS: f64 = 1.0;
 const MIN_TEST_BUDGET: u64 = 20 * MB;
+/// Record kinds of the scheduled speed test, one per engine.
+const SPEED_PROBES: [&str; 2] = ["speedtest", "throughput"];
 
 pub async fn run(agent: Arc<Agent>, store: SharedStore, mut shutdown: watch::Receiver<bool>) {
     // started before waiting for the network: heartbeats must keep coming while it is down
@@ -165,7 +168,7 @@ async fn throughput_loop(agent: Arc<Agent>, store: SharedStore, mut shutdown: wa
     };
 
     // continue the schedule across restarts, so a crash loop can't burn through data
-    let last = store.lock().unwrap().last_ts_ms("throughput").ok().flatten();
+    let last = store.lock().unwrap().last_ts_ms_of(&SPEED_PROBES).ok().flatten();
     let mut next = match last {
         Some(ts) => {
             let since = Duration::from_millis((now_ms() - ts).max(0) as u64);
@@ -195,8 +198,8 @@ async fn throughput_loop(agent: Arc<Agent>, store: SharedStore, mut shutdown: wa
         let _turn = take_turn(&agent, "throughput").await;
         match gate(&agent, &store, &mut postponed).await {
             Gate::Run { cap, busy } => {
-                tracing::info!(cap_mb = cap / MB, "speed test starting");
-                let mut rec = agent.run_throughput(cap).await;
+                tracing::info!(engine = ?agent.cfg.throughput.engine, cap_mb = cap / MB, "speed test starting");
+                let mut rec = agent.run_speed_test(cap).await;
                 if let Some(reason) = busy {
                     tracing::info!(%reason, "speed test ran on a busy link (postponed {postponed} times); flagged");
                     mark_busy(&mut rec);
@@ -238,17 +241,22 @@ async fn gate(agent: &Agent, store: &SharedStore, postponed: &mut u32) -> Gate {
     let (used, last) = {
         let s = store.lock().unwrap();
         let used = s.throughput_bytes_since(now_ms() - DAY_MS).unwrap_or(0);
-        let q = RecordQuery { probe: Some("throughput"), limit: Some(1), ..Default::default() };
-        (used, s.query(&q).ok().and_then(|mut v| v.pop()))
+        (used, s.latest_of(&SPEED_PROBES).ok().flatten())
     };
     let remaining = (c.daily_cap_mb * MB).saturating_sub(used);
-    if remaining < MIN_TEST_BUDGET {
+    // Ookla's CLI cannot be stopped at a byte cap, so it needs a whole test's worth of budget
+    let needed = match c.engine {
+        SpeedEngine::Ookla => (c.per_test_cap_mb * MB).max(MIN_TEST_BUDGET),
+        SpeedEngine::Cloudflare => MIN_TEST_BUDGET,
+    };
+    if remaining < needed {
         return retry("daily data budget used up", SPEEDTEST_RETRY);
     }
 
     let reference = last
         .and_then(|r| match r.data {
             ProbeData::Throughput(t) => Some((t.download.map(|d| d.mbps), t.upload.map(|u| u.mbps))),
+            ProbeData::Speedtest(t) => Some((t.download.map(|d| d.mbps), t.upload.map(|u| u.mbps))),
             _ => None,
         })
         .unwrap_or((None, None));

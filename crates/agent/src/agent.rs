@@ -1,16 +1,18 @@
 //! Runs each probe with the current config and wraps the results in records.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use netprobe_core::config::SpeedEngine;
 use netprobe_core::model::{HeartbeatData, IfaceInfo, ProbeData, TcpSystemData, flag};
 use netprobe_core::stats::{counter_delta, ratio_pct, round2};
 use netprobe_core::{Config, Record};
 use netprobe_platform::{NetworkContext, Platform, TcpCounters};
 use netprobe_probes::dns::{self, DnsParams};
 use netprobe_probes::latency::{self, LatencyParams};
-use netprobe_probes::{connection, iperf, net, rt, throughput};
+use netprobe_probes::{connection, iperf, net, rt, speedtest, throughput};
 use rustls::ClientConfig;
 use time::OffsetDateTime;
 use tokio::task::JoinSet;
@@ -30,6 +32,8 @@ pub struct Agent {
     /// Held by every test while it runs, so tests never overlap and one test's traffic
     /// never shows up in another's numbers. The heartbeat stays outside it.
     pub test_lock: tokio::sync::Mutex<()>,
+    /// The service's data directory; external programs that keep settings in HOME use it.
+    pub data_dir: Option<PathBuf>,
 }
 
 /// The network the measurements are taken on.
@@ -43,7 +47,20 @@ impl Agent {
     pub fn new(cfg: Config, identity: Identity) -> Self {
         let platform = netprobe_platform::current();
         let platform_name = platform.name();
-        Self { cfg, platform, identity, tls: net::tls_config(), platform_name, test_lock: tokio::sync::Mutex::new(()) }
+        Self {
+            cfg,
+            platform,
+            identity,
+            tls: net::tls_config(),
+            platform_name,
+            test_lock: tokio::sync::Mutex::new(()),
+            data_dir: None,
+        }
+    }
+
+    pub fn with_data_dir(mut self, dir: PathBuf) -> Self {
+        self.data_dir = Some(dir);
+        self
     }
 
     pub fn platform_name(&self) -> &str {
@@ -222,6 +239,30 @@ impl Agent {
         let out = throughput::run(params, self.platform.clone(), self.tls.clone()).await;
         let target = net::parse_url(&c.server).map(|t| t.host).ok();
         self.record(&snap, target, ProbeData::Throughput(out.data), out.flags)
+    }
+
+    /// The scheduled speed test with the configured engine.
+    pub async fn run_speed_test(&self, byte_cap: u64) -> Record {
+        match self.cfg.throughput.engine {
+            SpeedEngine::Ookla => self.run_speedtest().await,
+            SpeedEngine::Cloudflare => self.run_throughput(byte_cap).await,
+        }
+    }
+
+    /// One run of Ookla's Speedtest CLI against the configured server.
+    pub async fn run_speedtest(&self) -> Record {
+        let snap = self.snapshot();
+        let c = &self.cfg.ookla;
+        let params = speedtest::Params {
+            binary: c.binary.clone(),
+            server_id: (c.server_id > 0).then_some(c.server_id),
+            accept_license: c.accept_license,
+            timeout: Duration::from_secs(c.timeout_secs.max(30)),
+            home: self.data_dir.clone(),
+        };
+        let data = speedtest::run(&params).await;
+        let target = data.server_id.map_or_else(|| "ookla".to_string(), |id| format!("ookla:{id}"));
+        self.record(&snap, Some(target), ProbeData::Speedtest(data), vec![])
     }
 
     /// System-wide retransmission rate between two counter readings.

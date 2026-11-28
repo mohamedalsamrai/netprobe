@@ -135,7 +135,7 @@ fn parse(json: &Value) -> Result<(IperfDirection, u64, Option<String>), RunError
 }
 
 /// A path is used as is; a bare name is searched in PATH and then in `EXTRA_DIRS`.
-fn resolve_binary(name: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_binary(name: &str) -> Option<PathBuf> {
     if name.contains('/') {
         let p = PathBuf::from(name);
         return p.is_file().then_some(p);
