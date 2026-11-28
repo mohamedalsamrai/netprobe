@@ -17,6 +17,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::agent::{Agent, MB};
 use crate::report;
+use crate::upload;
 
 type SharedStore = Arc<Mutex<Store>>;
 
@@ -42,6 +43,10 @@ pub async fn run(agent: Arc<Agent>, store: SharedStore, mut shutdown: watch::Rec
         return;
     }
     tracing::info!("network is up, starting probes");
+    // records made before the clock is checked are marked clock_synced = false, so check first
+    if agent.cfg.clock.enabled && agent.check_clock().await.is_none() {
+        tracing::warn!("could not check the clock yet (no NTP or HTTPS time source answered); retrying hourly");
+    }
 
     let c = &agent.cfg;
     let light = [
@@ -70,6 +75,8 @@ pub async fn run(agent: Arc<Agent>, store: SharedStore, mut shutdown: watch::Rec
     set.spawn(iperf_loop(agent.clone(), store.clone(), shutdown.clone()));
     set.spawn(tcp_system_loop(agent.clone(), store.clone(), shutdown.clone()));
     set.spawn(maintenance_loop(agent.clone(), store.clone(), shutdown.clone()));
+    set.spawn(clock_loop(agent.clone(), shutdown.clone()));
+    set.spawn(upload_loop(agent.clone(), store.clone(), shutdown.clone()));
     set.spawn(network_watch(agent.clone(), shutdown.clone()));
 
     stopped(&mut shutdown).await;
@@ -79,7 +86,7 @@ pub async fn run(agent: Arc<Agent>, store: SharedStore, mut shutdown: watch::Rec
 
 /// Waits until no other test is running and returns the guard that keeps it that way.
 /// Tests queue in arrival order; a waiting test is delayed, never skipped.
-async fn take_turn<'a>(agent: &'a Agent, test: &str) -> tokio::sync::MutexGuard<'a, ()> {
+pub(crate) async fn take_turn<'a>(agent: &'a Agent, test: &str) -> tokio::sync::MutexGuard<'a, ()> {
     let asked = Instant::now();
     let guard = agent.test_lock.lock().await;
     let waited = asked.elapsed();
@@ -390,7 +397,8 @@ async fn heartbeat_loop(agent: Arc<Agent>, store: SharedStore, mut shutdown: wat
             _ = ticker.tick() => {}
             _ = stopped(&mut shutdown) => return,
         }
-        let rec = agent.heartbeat_record(started, period).await;
+        let buffered = if agent.cfg.upload.url.trim().is_empty() { None } else { store.lock().unwrap().unsent_count().ok() };
+        let rec = agent.heartbeat_record(started, period, buffered).await;
         save(&store, &[rec]);
     }
 }
@@ -421,7 +429,10 @@ async fn maintenance_loop(agent: Arc<Agent>, store: SharedStore, mut shutdown: w
         }
         let result = {
             let mut db = store.lock().unwrap();
-            db.rollup(now_ms()).and_then(|rows| Ok((rows, db.prune(now_ms(), s.raw_retention_days, s.hourly_retention_days)?)))
+            // while uploading is on, records not uploaded yet are kept longer
+            let keep_unsent = (!agent.cfg.upload.url.trim().is_empty()).then_some(agent.cfg.upload.keep_unsent_days);
+            db.rollup(now_ms())
+                .and_then(|rows| Ok((rows, db.prune(now_ms(), s.raw_retention_days, s.hourly_retention_days, keep_unsent)?)))
         };
         match result {
             Ok((rows, (raw, hourly))) => tracing::debug!(rows, raw, hourly, "rollup and prune done"),
@@ -429,6 +440,59 @@ async fn maintenance_loop(agent: Arc<Agent>, store: SharedStore, mut shutdown: w
         }
         if sleep_or_shutdown(MAINTENANCE_INTERVAL - Duration::from_secs(60), &mut shutdown).await {
             return;
+        }
+    }
+}
+
+/// Re-checks the clock against NTP every `check_minutes`.
+async fn clock_loop(agent: Arc<Agent>, mut shutdown: watch::Receiver<bool>) {
+    if !agent.cfg.clock.enabled {
+        return;
+    }
+    let period = Duration::from_secs(agent.cfg.clock.check_minutes.max(5) * 60);
+    loop {
+        if sleep_or_shutdown(period, &mut shutdown).await {
+            return;
+        }
+        agent.check_clock().await;
+    }
+}
+
+/// Uploads waiting records soon after start and then every `interval_secs`. Failures are
+/// logged once per distinct reason; the records stay in the local database meanwhile.
+async fn upload_loop(agent: Arc<Agent>, store: SharedStore, mut shutdown: watch::Receiver<bool>) {
+    let c = &agent.cfg.upload;
+    if c.url.trim().is_empty() {
+        tracing::info!("uploading is off (set [upload] url in the config to send records to the backend)");
+        return;
+    }
+    tracing::info!(url = %c.url, "uploading records every {}", report::human_duration(Duration::from_secs(c.interval_secs)));
+    let period = Duration::from_secs(c.interval_secs.max(30));
+    let mut last_error = String::new();
+    let mut wait = Duration::from_secs(20);
+    loop {
+        if sleep_or_shutdown(wait, &mut shutdown).await {
+            return;
+        }
+        wait = period;
+        match upload::upload_pending(&agent, &store).await {
+            upload::Outcome::Done { sent, rejected, waiting } => {
+                if !last_error.is_empty() {
+                    tracing::info!("uploading works again");
+                    last_error.clear();
+                }
+                if sent + rejected > 0 {
+                    tracing::info!(sent, rejected, waiting, "uploaded records");
+                }
+            }
+            upload::Outcome::Failed(e) => {
+                if e != last_error {
+                    tracing::warn!(error = %e, "upload failed; the records stay buffered and are retried");
+                    last_error = e;
+                } else {
+                    tracing::debug!(error = %e, "upload still failing");
+                }
+            }
         }
     }
 }

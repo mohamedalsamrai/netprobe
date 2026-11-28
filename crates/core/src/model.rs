@@ -37,6 +37,10 @@ pub struct Record {
     pub data: ProbeData,
     #[serde(default)]
     pub flags: Vec<String>,
+    /// Whether the clock had been checked against NTP and was right when this was
+    /// recorded; absent when the agent does not check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_synced: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -378,6 +382,12 @@ pub struct HeartbeatData {
     /// Whether 1.1.1.1 or 8.8.8.8 answered a TCP handshake at that moment.
     pub internet: bool,
     pub version: String,
+    /// Records waiting to be uploaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffered_count: Option<u64>,
+    /// System clock minus NTP time at the last check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_offset_ms: Option<f64>,
 }
 
 impl Record {
@@ -478,11 +488,13 @@ mod tests {
                 loss_pct: Loss { total: 0.0, up: None, down: None },
             }),
             flags: vec![],
+            clock_synced: Some(true),
         };
         let json = serde_json::to_value(&rec).unwrap();
         assert_eq!(json["probe"], "latency");
         assert_eq!(json["iface"]["type"], "wifi");
         assert_eq!(json["ts"], "2026-11-02T09:15:00Z");
+        assert_eq!(json["clock_synced"], true);
         let back: Record = serde_json::from_value(json).unwrap();
         assert_eq!(back.probe(), "latency");
         assert!(back.metrics().iter().any(|(k, v)| *k == "rtt_median_ms" && *v == 21.4));

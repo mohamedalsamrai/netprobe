@@ -12,7 +12,7 @@ use netprobe_core::{Config, Record};
 use netprobe_platform::{NetworkContext, Platform, TcpCounters};
 use netprobe_probes::dns::{self, DnsParams};
 use netprobe_probes::latency::{self, LatencyParams};
-use netprobe_probes::{connection, iperf, net, rt, speedtest, throughput};
+use netprobe_probes::{connection, iperf, net, rt, sntp, speedtest, throughput};
 use rustls::ClientConfig;
 use time::OffsetDateTime;
 use tokio::task::JoinSet;
@@ -23,17 +23,27 @@ use crate::identity::Identity;
 pub const WORKER_THREADS: usize = 2;
 pub const MB: u64 = 1_000_000;
 
+/// What the last clock check found.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClockStatus {
+    /// None until the first check succeeds.
+    pub synced: Option<bool>,
+    /// System clock minus true time.
+    pub offset_ms: Option<f64>,
+}
+
 pub struct Agent {
     pub cfg: Config,
     pub platform: Arc<dyn Platform>,
     pub identity: Identity,
-    tls: Arc<ClientConfig>,
+    pub tls: Arc<ClientConfig>,
     platform_name: String,
     /// Held by every test while it runs, so tests never overlap and one test's traffic
     /// never shows up in another's numbers. The heartbeat stays outside it.
     pub test_lock: tokio::sync::Mutex<()>,
     /// The service's data directory; external programs that keep settings in HOME use it.
     pub data_dir: Option<PathBuf>,
+    pub clock: std::sync::Mutex<ClockStatus>,
 }
 
 /// The network the measurements are taken on.
@@ -55,6 +65,7 @@ impl Agent {
             platform_name,
             test_lock: tokio::sync::Mutex::new(()),
             data_dir: None,
+            clock: std::sync::Mutex::new(ClockStatus::default()),
         }
     }
 
@@ -89,7 +100,50 @@ impl Agent {
             target,
             data,
             flags,
+            clock_synced: self.clock_flag(),
         }
+    }
+
+    /// `clock_synced` for a new record: false until a check has confirmed the clock.
+    pub fn clock_flag(&self) -> Option<bool> {
+        self.cfg.clock.enabled.then(|| self.clock.lock().unwrap().synced.unwrap_or(false))
+    }
+
+    /// Compares the system clock with NTP (HTTPS when UDP 123 is blocked) and updates the
+    /// status used for new records. A failed check keeps the previous status.
+    pub async fn check_clock(&self) -> Option<sntp::Sample> {
+        let c = &self.cfg.clock;
+        let mut sample = None;
+        for server in &c.servers {
+            match sntp::query(server, Duration::from_secs(3)).await {
+                Ok(s) => {
+                    sample = Some(s);
+                    break;
+                }
+                Err(e) => tracing::debug!(%server, error = %e, "NTP query failed"),
+            }
+        }
+        if sample.is_none() {
+            match sntp::https_trace(&self.tls, Duration::from_secs(8)).await {
+                Ok(s) => sample = Some(s),
+                Err(e) => tracing::debug!(error = %e, "HTTPS time check failed"),
+            }
+        }
+        let Some(s) = sample else {
+            tracing::debug!("clock not checked: no time source answered");
+            return None;
+        };
+        let synced = s.offset_ms.abs() <= c.max_offset_ms as f64;
+        let mut st = self.clock.lock().unwrap();
+        if st.synced != Some(synced) {
+            if synced {
+                tracing::info!(offset_ms = round2(s.offset_ms), source = %s.source, "clock is synchronised");
+            } else {
+                tracing::warn!(offset_ms = round2(s.offset_ms), source = %s.source, "clock is off; new records are marked clock_synced = false");
+            }
+        }
+        *st = ClockStatus { synced: Some(synced), offset_ms: Some(round2(s.offset_ms)) };
+        Some(s)
     }
 
     /// 4.1: every latency target in parallel, on a dedicated thread.
@@ -312,13 +366,16 @@ impl Agent {
     }
 
     /// "Alive" record; `started` is when the agent process began.
-    pub async fn heartbeat_record(&self, started: std::time::Instant, interval: Duration) -> Record {
+    /// `buffered` is how many records are waiting to be uploaded.
+    pub async fn heartbeat_record(&self, started: std::time::Instant, interval: Duration, buffered: Option<u64>) -> Record {
         let data = HeartbeatData {
             interval_s: interval.as_secs(),
             agent_uptime_s: started.elapsed().as_secs(),
             system_uptime_s: self.platform.uptime().map(|u| u.as_secs()),
             internet: self.has_internet().await,
             version: env!("CARGO_PKG_VERSION").into(),
+            buffered_count: buffered,
+            clock_offset_ms: self.clock.lock().unwrap().offset_ms,
         };
         self.record(&self.snapshot(), None, ProbeData::Heartbeat(data), vec![])
     }

@@ -122,7 +122,7 @@ fn is_loaded() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-fn ensure_root() -> anyhow::Result<()> {
+pub(crate) fn ensure_root() -> anyhow::Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         bail!("this needs administrator rights: run it with sudo");
     }
@@ -171,7 +171,7 @@ fn ensure_service_account() -> anyhow::Result<(u32, u32)> {
     Ok((id, gid))
 }
 
-fn lookup_user(name: &str) -> Option<(u32, u32)> {
+pub(crate) fn lookup_user(name: &str) -> Option<(u32, u32)> {
     let c = CString::new(name).ok()?;
     let pw = unsafe { libc::getpwnam(c.as_ptr()) };
     if pw.is_null() {
@@ -186,7 +186,7 @@ fn lookup_group(name: &str) -> Option<u32> {
     if gr.is_null() { None } else { unsafe { Some((*gr).gr_gid) } }
 }
 
-fn chown(path: &str, uid: u32, gid: u32) -> anyhow::Result<()> {
+pub(crate) fn chown(path: &str, uid: u32, gid: u32) -> anyhow::Result<()> {
     std::os::unix::fs::chown(path, Some(uid), Some(gid)).with_context(|| format!("chown {path}"))
 }
 

@@ -6,7 +6,10 @@ mod paths;
 mod report;
 mod scheduler;
 mod service;
+mod upload;
 
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -91,6 +94,8 @@ enum Cmd {
         #[arg(long)]
         purge: bool,
     },
+    /// Save the backend token for uploads, read from stdin (needs sudo)
+    SetToken,
     /// Print the configuration in effect
     Config {
         /// Print the commented default config instead
@@ -149,6 +154,7 @@ fn main() -> ExitCode {
         }
         Cmd::Install => service::install(),
         Cmd::Uninstall { purge } => service::uninstall(purge),
+        Cmd::SetToken => cmd_set_token(),
         Cmd::Config { default, config } => cmd_config(default, config),
     };
     match result {
@@ -230,7 +236,7 @@ fn cmd_once(probes: Vec<Probe>, quick: bool, cap_mb: Option<u64>, json: bool, co
                     records.push(agent.run_speedtest().await);
                 }
                 Probe::TcpSystem => {}
-                Probe::Heartbeat => records.push(agent.heartbeat_record(started, Duration::ZERO).await),
+                Probe::Heartbeat => records.push(agent.heartbeat_record(started, Duration::ZERO, None).await),
                 Probe::Iperf => {
                     if agent.cfg.iperf.server.is_empty() {
                         eprintln!("note: no iperf3 server set; add `server` under [iperf] in the config");
@@ -304,6 +310,7 @@ fn cmd_status(json: bool, data_dir: Option<PathBuf>) -> anyhow::Result<()> {
         connection: sections.connection,
         speed: sections.speed,
         ookla: sections.ookla,
+        upload: upload_status(&cfg, store.as_ref()),
         speed_data_24h_mb: used as f64 / MB as f64,
         daily_cap_mb: cfg.throughput.daily_cap_mb,
         tcp_retrans_1h_pct: sections.tcp_retrans_1h_pct,
@@ -372,6 +379,57 @@ fn cmd_history(
         for r in &records {
             println!("{}  {}", report::local_time(r.ts), report::summary_line(r));
         }
+    }
+    Ok(())
+}
+
+/// What `netprobe status` says about uploading: read from the database the service writes.
+fn upload_status(cfg: &Config, store: Option<&Store>) -> Option<report::UploadRow> {
+    if cfg.upload.url.trim().is_empty() {
+        return None;
+    }
+    let meta = |k: &str| store.and_then(|s| s.meta(k).ok().flatten()).filter(|v| !v.is_empty());
+    Some(report::UploadRow {
+        url: cfg.upload.url.clone(),
+        waiting: store.and_then(|s| s.unsent_count().ok()),
+        last_ok_age_s: meta(upload::META_LAST_OK).and_then(|v| v.parse::<i64>().ok()).map(|ms| ((now_ms() - ms).max(0) / 1000) as u64),
+        last_error: meta(upload::META_LAST_ERROR).and_then(|v| v.split_once('|').map(|(_, m)| m.to_string())),
+    })
+}
+
+/// Writes the token for uploads where only the service account can read it. The token is
+/// read from stdin, never from the command line, so it does not show up in `ps`.
+fn cmd_set_token() -> anyhow::Result<()> {
+    service::ensure_root()?;
+    let dir = Path::new(paths::SYSTEM_DIR);
+    if !dir.exists() {
+        bail!("netprobe is not installed yet: sudo netprobe install");
+    }
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        eprintln!("Paste the agent token from the dashboard (Admin → Issue token) and press Enter:");
+    }
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let token = line.trim();
+    if token.is_empty() || token.len() > 512 || token.chars().any(char::is_whitespace) {
+        bail!("that does not look like a token");
+    }
+    let path = dir.join(paths::TOKEN_FILE);
+    let tmp = dir.join(format!("{}.new", paths::TOKEN_FILE));
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        writeln!(f, "{token}")?;
+    }
+    if let Some((uid, gid)) = service::lookup_user(paths::SERVICE_USER) {
+        service::chown(&tmp.to_string_lossy(), uid, gid)?;
+    }
+    std::fs::rename(&tmp, &path)?;
+    println!("saved the upload token to {} (readable only by the service)", path.display());
+    let cfg = Config::load(&dir.join(paths::CONFIG_FILE)).unwrap_or_default();
+    if cfg.upload.url.trim().is_empty() {
+        println!("uploading is still off: set [upload] url in the config, then sudo launchctl kickstart -k system/{}", paths::LABEL);
+    } else {
+        println!("the service uses it at its next upload (within {} s)", cfg.upload.interval_secs);
     }
     Ok(())
 }

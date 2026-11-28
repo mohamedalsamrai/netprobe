@@ -108,6 +108,27 @@ accept_license = true    # you have read and accepted Ookla's terms
 
 Until `accept_license = true`, each scheduled test is stored as failed with the reason. Ookla's test cannot be stopped at a byte limit, so it only starts while at least `per_test_cap_mb` of the daily budget is left. Records are stored with `probe = "speedtest"`; Cloudflare results stay `probe = "throughput"`.
 
+## Uploading to the backend
+
+The agent sends its records to the ISP Benchmark backend in batches (`POST /api/agent/records`). A record is marked as sent only after the backend answers 201 and lists it; until then it stays in the local database and is retried every `interval_secs`. Records not yet uploaded are kept for `keep_unsent_days` (30) instead of the usual 7, so a long outage or a power cut loses nothing. Each upload takes the same lock as the tests, so it never shares the link with a measurement. Heartbeats report how many records are waiting (`buffered_count`).
+
+```toml
+[upload]
+url = "https://isp.example.edu/api/agent/records"
+```
+
+The token comes from the dashboard (Admin → Issue token) and is kept out of `config.toml`, which every user can read:
+
+```sh
+sudo netprobe set-token          # paste the token, press Enter; stored in upload-token, readable only by _netprobe
+```
+
+The first upload binds the token to this installation; `netprobe status` shows how many records are waiting and the last success or error.
+
+## Clock check
+
+Right after the network comes up, and every `check_minutes` (60) after that, the agent compares the system clock with NTP (`time.apple.com`, then `time.cloudflare.com`, then `pool.ntp.org`; over HTTPS from Cloudflare if UDP 123 is blocked). Every record carries `clock_synced`: false until the first check has confirmed the clock, and false while it is off by more than `max_offset_ms` (1000). The clock itself is never changed. `netprobe status` shows the last offset.
+
 ## Speed test rules
 
 - Postponed on metered connections (Personal Hotspot, cellular, Low Data Mode) and on battery power, with a retry every 30 minutes.
@@ -119,4 +140,4 @@ Until `accept_license = true`, each scheduled test is stored as failed with the 
 
 ## Privacy
 
-netprobe does not read user traffic. The network identifier is a salted hash of the gateway's MAC address. From Cloudflare's responses it keeps only the data center name (`colo`). From Ookla's result it keeps the numbers and the server, not the ISP name, the public IP or the result link. It does not store your IP address or location. Nothing is uploaded anywhere.
+netprobe does not read user traffic. The network identifier is a salted hash of the gateway's MAC address. From Cloudflare's responses it keeps only the data center name (`colo`). From Ookla's result it keeps the numbers and the server, not the ISP name, the public IP or the result link. It does not store your IP address or location. Records are uploaded only when `[upload] url` is set, and only to that address.

@@ -17,6 +17,8 @@ pub struct Config {
     pub storage: StorageConfig,
     pub heartbeat: HeartbeatConfig,
     pub iperf: IperfConfig,
+    pub clock: ClockConfig,
+    pub upload: UploadConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -252,6 +254,62 @@ impl Default for IperfConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClockConfig {
+    /// Check the system clock against NTP; records are marked `clock_synced = false` while
+    /// it is off or not yet checked. The clock itself is never changed.
+    pub enabled: bool,
+    /// Asked in order until one answers (SNTP, UDP 123).
+    pub servers: Vec<String>,
+    pub check_minutes: u64,
+    /// A larger difference counts as "not synchronised".
+    pub max_offset_ms: u64,
+}
+
+impl Default for ClockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            servers: vec!["time.apple.com".into(), "time.cloudflare.com".into(), "pool.ntp.org".into()],
+            check_minutes: 60,
+            max_offset_ms: 1000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UploadConfig {
+    /// The backend's records endpoint, e.g. "https://isp.example.edu/api/agent/records";
+    /// empty turns uploading off.
+    pub url: String,
+    /// File holding the agent's token (`sudo netprobe set-token` writes it); empty means
+    /// `upload-token` in the data directory. The token is kept out of this file, which
+    /// every user can read.
+    pub token_file: String,
+    pub interval_secs: u64,
+    /// Records per request (the backend accepts up to 10000).
+    pub batch_size: usize,
+    pub timeout_secs: u64,
+    /// Records not uploaded yet are kept this long, past `raw_retention_days`, so an
+    /// outage loses nothing.
+    pub keep_unsent_days: u32,
+}
+
+impl Default for UploadConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            token_file: String::new(),
+            interval_secs: 300,
+            batch_size: 1000,
+            timeout_secs: 60,
+            keep_unsent_days: 30,
+        }
+    }
+}
+
 impl Config {
     /// Loads `path`, or returns the defaults when the file does not exist.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -349,6 +407,20 @@ connect_timeout_ms = 5000
 busy_retries = 3        # when the server is running another agent's test
 busy_retry_secs = 60
 skip_on_metered = true
+
+[clock]
+enabled = true          # check the clock against NTP; records get clock_synced = false while it is off
+servers = ["time.apple.com", "time.cloudflare.com", "pool.ntp.org"]
+check_minutes = 60
+max_offset_ms = 1000
+
+[upload]
+url = ""                # e.g. "https://isp.example.edu/api/agent/records"; empty = off
+token_file = ""         # empty = upload-token in the data directory (sudo netprobe set-token writes it)
+interval_secs = 300
+batch_size = 1000
+timeout_secs = 60
+keep_unsent_days = 30   # records not uploaded yet outlive raw_retention_days this long
 "#;
 
 #[cfg(test)]

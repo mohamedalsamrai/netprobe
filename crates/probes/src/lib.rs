@@ -3,10 +3,12 @@
 
 pub mod connection;
 pub mod dns;
+pub mod http;
 pub mod icmp;
 pub mod iperf;
 pub mod latency;
 pub mod net;
 pub mod rt;
+pub mod sntp;
 pub mod speedtest;
 pub mod throughput;

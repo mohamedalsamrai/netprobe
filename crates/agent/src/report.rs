@@ -337,6 +337,7 @@ pub struct Status {
     pub connection: Vec<ConnRow>,
     pub speed: Option<SpeedRow>,
     pub ookla: Option<OoklaRow>,
+    pub upload: Option<UploadRow>,
     pub speed_data_24h_mb: f64,
     pub daily_cap_mb: u64,
     pub tcp_retrans_1h_pct: Option<f64>,
@@ -358,9 +359,19 @@ pub struct IperfRow {
 }
 
 #[derive(Debug, Serialize)]
+pub struct UploadRow {
+    pub url: String,
+    pub waiting: Option<u64>,
+    pub last_ok_age_s: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct HeartbeatRow {
     pub age_s: u64,
     pub internet: bool,
+    pub clock_synced: Option<bool>,
+    pub clock_offset_ms: Option<f64>,
     /// Heartbeats in the last 24 hours, and how many a full day would have.
     pub count_24h: u32,
     pub expected_24h: u32,
@@ -587,6 +598,8 @@ pub fn build_status(records: &[Record], last_speed: Option<&Record>) -> Sections
         ProbeData::Heartbeat(d) => Some(HeartbeatRow {
             age_s: age(r.ts).as_secs(),
             internet: d.internet,
+            clock_synced: r.clock_synced,
+            clock_offset_ms: d.clock_offset_ms,
             count_24h: beats.len() as u32,
             expected_24h: (DAY.as_secs() / d.interval_s.max(1)) as u32,
         }),
@@ -742,12 +755,26 @@ pub fn print_status(s: &Status) {
         println!("\nTCP retransmissions, whole system (1h): {t:.2}%");
     }
     if let Some(h) = &s.heartbeat {
+        let clock = match (h.clock_synced, h.clock_offset_ms) {
+            (Some(true), Some(o)) => format!(" · clock ok ({o:+.0} ms)"),
+            (Some(false), Some(o)) => format!(" · clock OFF by {:.1} s", o / 1000.0),
+            (Some(false), None) => " · clock not checked yet".into(),
+            _ => String::new(),
+        };
         println!(
-            "\nHEARTBEAT  last {} ago · internet {} · {} / {} in 24h",
+            "\nHEARTBEAT  last {} ago · internet {} · {} / {} in 24h{clock}",
             human_duration(Duration::from_secs(h.age_s)),
             if h.internet { "ok" } else { "down" },
             h.count_24h,
             h.expected_24h
         );
+    }
+    if let Some(u) = &s.upload {
+        let last = u.last_ok_age_s.map_or("never".into(), |a| format!("{} ago", human_duration(Duration::from_secs(a))));
+        println!("\nUPLOAD  to {}", u.url);
+        println!("  {} records waiting · last success {last}", u.waiting.map_or("-".into(), |n| n.to_string()));
+        if let Some(e) = &u.last_error {
+            println!("  last error: {e}");
+        }
     }
 }

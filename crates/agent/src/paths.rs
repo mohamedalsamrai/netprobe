@@ -10,6 +10,8 @@ pub const LOG_DIR: &str = "/Library/Logs/netprobe";
 pub const SERVICE_USER: &str = "_netprobe";
 pub const DB_FILE: &str = "netprobe.db";
 pub const CONFIG_FILE: &str = "config.toml";
+/// The backend token for uploads, readable only by the service account.
+pub const TOKEN_FILE: &str = "upload-token";
 
 /// Per-user data directory, used by `netprobe run` when started by hand.
 pub fn user_dir() -> PathBuf {

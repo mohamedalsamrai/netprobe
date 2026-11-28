@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS measurements (
     probe      TEXT NOT NULL,
     target     TEXT,
     network_id TEXT,
-    data       TEXT NOT NULL
+    data       TEXT NOT NULL,
+    sent       INTEGER NOT NULL DEFAULT 0  -- 1 once the backend has acknowledged it
 );
 CREATE INDEX IF NOT EXISTS measurements_probe_ts ON measurements(probe, ts_ms);
 CREATE INDEX IF NOT EXISTS measurements_ts ON measurements(ts_ms);
@@ -71,6 +72,11 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        // databases from before uploading existed get the column (every record unsent)
+        if !conn.prepare("SELECT 1 FROM pragma_table_info('measurements') WHERE name = 'sent'")?.exists([])? {
+            conn.execute_batch("ALTER TABLE measurements ADD COLUMN sent INTEGER NOT NULL DEFAULT 0")?;
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS measurements_unsent ON measurements(ts_ms) WHERE sent = 0")?;
         Ok(Self { conn })
     }
 
@@ -161,6 +167,40 @@ impl Store {
         Ok(best)
     }
 
+    /// Records the backend has not acknowledged yet, oldest first, as (id, stored JSON).
+    pub fn unsent(&self, limit: usize) -> anyhow::Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare_cached("SELECT id, data FROM measurements WHERE sent = 0 ORDER BY ts_ms LIMIT ?1")?;
+        let rows = stmt.query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn unsent_count(&self) -> anyhow::Result<u64> {
+        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM measurements WHERE sent = 0", [], |r| r.get(0))?;
+        Ok(n.max(0) as u64)
+    }
+
+    pub fn mark_sent(&mut self, ids: &[String]) -> anyhow::Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        {
+            let mut stmt = tx.prepare_cached("UPDATE measurements SET sent = 1 WHERE id = ?1")?;
+            for id in ids {
+                n += stmt.execute([id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    pub fn meta(&self, key: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", params![key, value])?;
+        Ok(())
+    }
+
     /// Bytes used by speed tests and iperf3 since `since_ms`, for the daily data budget.
     pub fn throughput_bytes_since(&self, since_ms: i64) -> anyhow::Result<u64> {
         let total: i64 = self.conn.query_row(
@@ -214,11 +254,17 @@ impl Store {
         Ok(rows)
     }
 
-    /// Deletes raw records and hourly summaries past their retention.
-    pub fn prune(&self, now_ms: i64, raw_days: u32, hourly_days: u32) -> anyhow::Result<(usize, usize)> {
-        let raw = self
-            .conn
-            .execute("DELETE FROM measurements WHERE ts_ms < ?1", [now_ms - i64::from(raw_days) * DAY_MS])?;
+    /// Deletes raw records and hourly summaries past their retention. With `keep_unsent_days`,
+    /// records not uploaded yet are kept that long instead.
+    pub fn prune(&self, now_ms: i64, raw_days: u32, hourly_days: u32, keep_unsent_days: Option<u32>) -> anyhow::Result<(usize, usize)> {
+        let raw_cut = now_ms - i64::from(raw_days) * DAY_MS;
+        let raw = match keep_unsent_days {
+            None => self.conn.execute("DELETE FROM measurements WHERE ts_ms < ?1", [raw_cut])?,
+            Some(days) => self.conn.execute(
+                "DELETE FROM measurements WHERE ts_ms < ?1 AND (sent = 1 OR ts_ms < ?2)",
+                [raw_cut, now_ms - i64::from(days.max(raw_days)) * DAY_MS],
+            )?,
+        };
         let hourly = self
             .conn
             .execute("DELETE FROM hourly WHERE hour_ms < ?1", [now_ms - i64::from(hourly_days) * DAY_MS])?;
@@ -315,6 +361,7 @@ mod tests {
                 loss_pct: Loss { total: 0.0, up: None, down: None },
             }),
             flags: vec![],
+            clock_synced: None,
         }
     }
 
@@ -360,7 +407,39 @@ mod tests {
         t.data = ProbeData::Throughput(ThroughputData { bytes_total: 120_000_000, ..Default::default() });
         s.insert_all(&[latency("old", now - 8 * DAY_MS, 1.0), t]).unwrap();
         assert_eq!(s.throughput_bytes_since(now - DAY_MS).unwrap(), 120_000_000);
-        assert_eq!(s.prune(now, 7, 90).unwrap().0, 1);
+        assert_eq!(s.prune(now, 7, 90, None).unwrap().0, 1);
+    }
+
+    #[test]
+    fn unsent_records_are_kept_until_acknowledged() {
+        let (_d, mut s) = temp_db();
+        let now = 60 * DAY_MS;
+        s.insert_all(&[latency("old", now - 10 * DAY_MS, 1.0), latency("older", now - 40 * DAY_MS, 1.0), latency("new", now - HOUR_MS, 2.0)])
+            .unwrap();
+        assert_eq!(s.unsent_count().unwrap(), 3);
+        let batch = s.unsent(2).unwrap();
+        assert_eq!(batch.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["older", "old"], "oldest first");
+        assert!(batch[0].1.contains(r#""probe":"latency""#), "the record JSON as stored");
+
+        // past the 7-day retention but not uploaded: kept up to keep_unsent_days
+        assert_eq!(s.prune(now, 7, 90, Some(30)).unwrap().0, 1, "only the 40-day-old one goes");
+        assert_eq!(s.mark_sent(&["old".into()]).unwrap(), 1);
+        assert_eq!(s.prune(now, 7, 90, Some(30)).unwrap().0, 1, "uploaded, so the normal retention applies");
+        assert_eq!(s.unsent_count().unwrap(), 1);
+        s.set_meta("upload_last_ok_ms", "123").unwrap();
+        assert_eq!(s.meta("upload_last_ok_ms").unwrap().as_deref(), Some("123"));
+    }
+
+    #[test]
+    fn old_databases_get_the_sent_column() {
+        let d = tempdir::Dir::new();
+        let path = d.path.join("old.db");
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch("CREATE TABLE measurements (id TEXT PRIMARY KEY, ts_ms INTEGER NOT NULL, probe TEXT NOT NULL, target TEXT, network_id TEXT, data TEXT NOT NULL)").unwrap();
+        drop(c);
+        let mut s = Store::open(&path).unwrap();
+        s.insert_all(&[latency("1", 1_000, 1.0)]).unwrap();
+        assert_eq!(s.unsent_count().unwrap(), 1);
     }
 
     #[test]
