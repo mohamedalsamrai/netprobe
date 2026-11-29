@@ -377,7 +377,7 @@ daily_cap_mb = 4096     # rolling 24 hours; 24 hourly tests need about 2-4 GB
 skip_on_metered = true  # Personal Hotspot, cellular, Low Data Mode
 skip_on_battery = true
 busy_check_secs = 10    # watch the link this long before speed tests and iperf3
-busy_threshold_pct = 10.0  # busy = other traffic above this % of the last result; flagged link_busy
+busy_threshold_pct = 10.0  # busy = other traffic above this % of the last result (at least 1 Mbps); flagged link_busy
 latency_target = "1.1.1.1"
 
 [ookla]

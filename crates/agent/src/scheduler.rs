@@ -28,8 +28,9 @@ const NETWORK_WATCH_INTERVAL: Duration = Duration::from_secs(30);
 const SPEEDTEST_RETRY: Duration = Duration::from_secs(30 * 60);
 const BUSY_RETRY: Duration = Duration::from_secs(10 * 60);
 const BUSY_MAX_POSTPONES: u32 = 3;
-/// Background traffic threshold when there is no previous speed test to compare with.
-const BUSY_FALLBACK_MBPS: f64 = 1.0;
+/// Background traffic up to this never makes the link busy. Also the threshold when there
+/// is no previous test to compare with.
+const BUSY_MIN_MBPS: f64 = 1.0;
 const MIN_TEST_BUDGET: u64 = 20 * MB;
 /// Record kinds of the scheduled speed test, one per engine.
 const SPEED_PROBES: [&str; 2] = ["speedtest", "throughput"];
@@ -276,8 +277,15 @@ async fn gate(agent: &Agent, store: &SharedStore, postponed: &mut u32) -> Gate {
     Gate::Run { cap: (c.per_test_cap_mb * MB).min(remaining), busy }
 }
 
+/// Background traffic above this many Mbps makes the link busy: `pct` of the last result,
+/// but at least `BUSY_MIN_MBPS`. Without the minimum, one very slow result (0.24 Mbps gives
+/// a limit of 0.024) would flag the next test because of ordinary background chatter.
+fn busy_limit_mbps(last_mbps: Option<f64>, pct: f64) -> f64 {
+    last_mbps.map_or(BUSY_MIN_MBPS, |v| (v * pct / 100.0).max(BUSY_MIN_MBPS))
+}
+
 /// Watches the interface for `busy_check_secs` and describes the traffic if it is above
-/// `busy_threshold_pct` of the reference (download, upload) speeds. Only this machine's
+/// `busy_limit_mbps` for the reference (download, upload) speeds. Only this machine's
 /// own traffic is visible, not other devices behind the same router.
 async fn link_busy(agent: &Agent, ifname: Option<&str>, reference: (Option<f64>, Option<f64>)) -> Option<String> {
     let c = &agent.cfg.throughput;
@@ -286,7 +294,7 @@ async fn link_busy(agent: &Agent, ifname: Option<&str>, reference: (Option<f64>,
         return None;
     }
     let (rx_mbps, tx_mbps) = background_mbps(agent, ifname?, window).await?;
-    let limit = |r: Option<f64>| r.filter(|v| *v > 0.0).map_or(BUSY_FALLBACK_MBPS, |v| v * c.busy_threshold_pct / 100.0);
+    let limit = |r: Option<f64>| busy_limit_mbps(r, c.busy_threshold_pct);
     (rx_mbps > limit(reference.0) || tx_mbps > limit(reference.1))
         .then(|| format!("link busy ({rx_mbps:.1} Mbps in, {tx_mbps:.1} Mbps out over {} s)", window.as_secs()))
 }
@@ -535,6 +543,20 @@ mod tests {
         assert_eq!(next_aligned(720, three_h, 600), Duration::from_secs(three_h - 120));
         // 02:59:00 for slot 0: one minute to go
         assert_eq!(next_aligned(three_h as i64 - 60, three_h, 0), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn busy_limit_never_drops_below_the_minimum() {
+        // a 0.24 / 1.26 Mbps result must not turn 0.2 Mbps of background chatter into a busy link
+        assert_eq!(busy_limit_mbps(Some(0.24), 10.0), 1.0);
+        assert_eq!(busy_limit_mbps(Some(1.26), 10.0), 1.0);
+        // no earlier result, or one without a usable speed
+        assert_eq!(busy_limit_mbps(None, 10.0), 1.0);
+        assert_eq!(busy_limit_mbps(Some(0.0), 10.0), 1.0);
+        // from 10 Mbps up the percentage decides, as before
+        assert_eq!(busy_limit_mbps(Some(10.0), 10.0), 1.0);
+        assert_eq!(busy_limit_mbps(Some(90.0), 10.0), 9.0);
+        assert_eq!(busy_limit_mbps(Some(40.0), 25.0), 10.0);
     }
 
     #[test]
