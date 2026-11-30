@@ -1,6 +1,9 @@
-# Router builds: one static binary per CPU, built in Docker (cross), unit-tested under
-# QEMU user emulation, then installed and run on the official OpenWrt image for that CPU,
-# booted in QEMU.
+# Router builds: one static binary per CPU, unit-tested under QEMU user emulation, then
+# installed and run on the official OpenWrt image for that CPU, booted in QEMU.
+#
+# ARM and x86 build in Docker with cross. cross has no images for MIPS (a tier-3 target in
+# Rust, so nightly builds the standard library itself): MIPS builds with the C compiler and
+# musl from OpenWrt's own SDK for that CPU, the toolchain that builds the router's firmware.
 name: router builds
 
 on:
@@ -31,46 +34,85 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # MIPS: older TP-Link routers (ath79) are big-endian, MT7621 routers little-endian.
-          # Rust has no prebuilt standard library for them, so nightly builds it (build-std).
-          - { arch: mips, target: mips-unknown-linux-musl, toolchain: nightly, build_std: true }
-          - { arch: mipsel, target: mipsel-unknown-linux-musl, toolchain: nightly, build_std: true }
-          - { arch: mips64, target: mips64-unknown-linux-muslabi64, toolchain: nightly, build_std: true }
-          - { arch: armv7, target: armv7-unknown-linux-musleabihf, toolchain: stable, build_std: false }
-          - { arch: aarch64, target: aarch64-unknown-linux-musl, toolchain: stable, build_std: false }
-          - { arch: x86_64, target: x86_64-unknown-linux-musl, toolchain: stable, build_std: false }
+          # older TP-Link and other Atheros/Qualcomm routers: big-endian
+          - { arch: mips, target: mips-unknown-linux-musl, sdk: ath79/generic, qemu: mips }
+          # MediaTek MT7621/MT7628 routers: little-endian
+          - { arch: mipsel, target: mipsel-unknown-linux-musl, sdk: ramips/mt7621, qemu: mipsel }
+          # generic MIPS64r2 (runs on Cavium Octeon too)
+          - { arch: mips64, target: mips64-unknown-linux-muslabi64, sdk: malta/be64, qemu: mips64 }
+          - { arch: armv7, target: armv7-unknown-linux-musleabihf }
+          - { arch: aarch64, target: aarch64-unknown-linux-musl }
+          - { arch: x86_64, target: x86_64-unknown-linux-musl }
     steps:
       - uses: actions/checkout@v4
 
-      - name: Rust ${{ matrix.toolchain }}
+      # ── ARM and x86: cross ──────────────────────────────────────────────────────────
+      - name: Rust and cross
+        if: ${{ !matrix.sdk }}
         run: |
-          rustup toolchain install ${{ matrix.toolchain }} --profile minimal --no-self-update
-          if [ "${{ matrix.build_std }}" = "true" ]; then
-            rustup component add rust-src --toolchain ${{ matrix.toolchain }}
-          else
-            rustup target add ${{ matrix.target }} --toolchain ${{ matrix.toolchain }}
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup target add ${{ matrix.target }} --toolchain stable
+          cargo install cross --git https://github.com/cross-rs/cross --locked
+
+      - name: Build (cross)
+        if: ${{ !matrix.sdk }}
+        run: cross +stable build --release --locked --target ${{ matrix.target }} -p netprobe
+
+      - name: Unit tests under QEMU (cross)
+        if: ${{ !matrix.sdk }}
+        run: cross +stable test --locked --target ${{ matrix.target }} --workspace
+
+      # ── MIPS: OpenWrt SDK toolchain, nightly Rust, QEMU user emulation ────────────
+      - name: Rust nightly, QEMU user emulation and the OpenWrt toolchain
+        if: ${{ matrix.sdk }}
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src --no-self-update
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user-static
+          BASE="https://downloads.openwrt.org/releases/$OPENWRT_VERSION/targets/${{ matrix.sdk }}"
+          SDK=$(curl -fsS "$BASE/" | grep -o 'openwrt-sdk-[^"]*Linux-x86_64\.tar\.zst' | head -1)
+          curl -fsSO "$BASE/$SDK"
+          curl -fsS "$BASE/sha256sums" | grep -F "*$SDK" | sed 's/\*/ /' | sha256sum -c -
+          mkdir sdk && tar --zstd -xf "$SDK" -C sdk --wildcards '*/staging_dir/toolchain-*' && rm "$SDK"
+
+          TC=$(ls -d "$PWD"/sdk/*/staging_dir/toolchain-*)
+          GCC=$(ls "$TC"/bin/*-openwrt-linux-musl-gcc | head -1)
+          PREFIX=$(basename "$GCC" -gcc)
+          T=${{ matrix.target }}
+          L=$(echo "$T" | tr '-' '_')
+          U=$(echo "$L" | tr 'a-z' 'A-Z')
+          # Rust's static musl build links libunwind; GCC's unwinder provides the same functions
+          mkdir unwind && ln -s "$("$GCC" -print-file-name=libgcc_eh.a)" unwind/libunwind.a
+          FLAGS="-C target-feature=+crt-static"
+          if echo | "$GCC" -dM -E - | grep -q __mips_soft_float; then
+            echo "the OpenWrt toolchain uses soft float"
+            FLAGS="-C target-feature=+crt-static,+soft-float"
           fi
+          {
+            echo "STAGING_DIR=$(dirname "$TC")"
+            echo "CC_$L=$GCC"
+            echo "AR_$L=$TC/bin/$PREFIX-ar"
+            echo "CARGO_TARGET_${U}_LINKER=$GCC"
+            echo "CARGO_TARGET_${U}_RUSTFLAGS=$FLAGS -L native=$PWD/unwind"
+            echo "CARGO_TARGET_${U}_RUNNER=qemu-${{ matrix.qemu }}-static"
+          } >> "$GITHUB_ENV"
+          "$GCC" --version | head -1
 
-      - name: Install cross (Docker images with the C toolchain and QEMU)
-        run: cargo install cross --git https://github.com/cross-rs/cross --locked
+      - name: Build (OpenWrt toolchain)
+        if: ${{ matrix.sdk }}
+        run: cargo +nightly build --release --locked --target ${{ matrix.target }} -p netprobe -Zbuild-std=std,panic_abort
 
-      - name: Build
-        run: |
-          STD=""
-          if [ "${{ matrix.build_std }}" = "true" ]; then STD="-Zbuild-std=std,panic_abort"; fi
-          cross +${{ matrix.toolchain }} build --release --locked --target ${{ matrix.target }} -p netprobe $STD
+      - name: Unit tests under QEMU (OpenWrt toolchain)
+        if: ${{ matrix.sdk }}
+        run: cargo +nightly test --locked --target ${{ matrix.target }} --workspace -Zbuild-std
 
-      - name: Unit tests under QEMU
-        run: |
-          STD=""
-          if [ "${{ matrix.build_std }}" = "true" ]; then STD="-Zbuild-std"; fi
-          cross +${{ matrix.toolchain }} test --locked --target ${{ matrix.target }} --workspace $STD
-
+      # ── every CPU ─────────────────────────────────────────────────────────────────
       - name: Size
         run: |
           BIN=target/${{ matrix.target }}/release/netprobe
           file "$BIN"
           SIZE=$(stat -c %s "$BIN")
+          echo "${{ matrix.arch }}: $((SIZE / 1024)) KiB"
           echo "| ${{ matrix.arch }} | ${{ matrix.target }} | $((SIZE / 1024)) KiB |" >> "$GITHUB_STEP_SUMMARY"
           mkdir -p out && cp "$BIN" out/netprobe && (cd out && sha256sum netprobe > netprobe.sha256)
 
@@ -83,6 +125,8 @@ jobs:
   openwrt:
     name: OpenWrt ${{ matrix.arch }} in QEMU
     needs: build
+    # each CPU whose build succeeded; the others fail at the download
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -115,4 +159,5 @@ jobs:
         run: python3 ci/openwrt-vm.py download --arch ${{ matrix.arch }} --version "$OPENWRT_VERSION" --images images
 
       - name: Install and run netprobe on OpenWrt
+        timeout-minutes: 30
         run: python3 ci/openwrt-vm.py test --arch ${{ matrix.arch }} --version "$OPENWRT_VERSION" --images images --binary bin/netprobe
