@@ -1,0 +1,118 @@
+# Router builds: one static binary per CPU, built in Docker (cross), unit-tested under
+# QEMU user emulation, then installed and run on the official OpenWrt image for that CPU,
+# booted in QEMU.
+name: router builds
+
+on:
+  push:
+    paths:
+      - "crates/**"
+      - "packaging/openwrt/**"
+      - "ci/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - ".github/workflows/router.yml"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  OPENWRT_VERSION: "24.10.8"
+
+jobs:
+  build:
+    name: build ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # MIPS: older TP-Link routers (ath79) are big-endian, MT7621 routers little-endian.
+          # Rust has no prebuilt standard library for them, so nightly builds it (build-std).
+          - { arch: mips, target: mips-unknown-linux-musl, toolchain: nightly, build_std: true }
+          - { arch: mipsel, target: mipsel-unknown-linux-musl, toolchain: nightly, build_std: true }
+          - { arch: mips64, target: mips64-unknown-linux-muslabi64, toolchain: nightly, build_std: true }
+          - { arch: armv7, target: armv7-unknown-linux-musleabihf, toolchain: stable, build_std: false }
+          - { arch: aarch64, target: aarch64-unknown-linux-musl, toolchain: stable, build_std: false }
+          - { arch: x86_64, target: x86_64-unknown-linux-musl, toolchain: stable, build_std: false }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust ${{ matrix.toolchain }}
+        run: |
+          rustup toolchain install ${{ matrix.toolchain }} --profile minimal --no-self-update
+          if [ "${{ matrix.build_std }}" = "true" ]; then
+            rustup component add rust-src --toolchain ${{ matrix.toolchain }}
+          else
+            rustup target add ${{ matrix.target }} --toolchain ${{ matrix.toolchain }}
+          fi
+
+      - name: Install cross (Docker images with the C toolchain and QEMU)
+        run: cargo install cross --git https://github.com/cross-rs/cross --locked
+
+      - name: Build
+        run: |
+          STD=""
+          if [ "${{ matrix.build_std }}" = "true" ]; then STD="-Zbuild-std=std,panic_abort"; fi
+          cross +${{ matrix.toolchain }} build --release --locked --target ${{ matrix.target }} -p netprobe $STD
+
+      - name: Unit tests under QEMU
+        run: |
+          STD=""
+          if [ "${{ matrix.build_std }}" = "true" ]; then STD="-Zbuild-std"; fi
+          cross +${{ matrix.toolchain }} test --locked --target ${{ matrix.target }} --workspace $STD
+
+      - name: Size
+        run: |
+          BIN=target/${{ matrix.target }}/release/netprobe
+          file "$BIN"
+          SIZE=$(stat -c %s "$BIN")
+          echo "| ${{ matrix.arch }} | ${{ matrix.target }} | $((SIZE / 1024)) KiB |" >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p out && cp "$BIN" out/netprobe && (cd out && sha256sum netprobe > netprobe.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netprobe-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+
+  openwrt:
+    name: OpenWrt ${{ matrix.arch }} in QEMU
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [mips, mipsel, mips64, armv7, aarch64, x86_64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: netprobe-${{ matrix.arch }}
+          path: bin
+
+      - name: Install QEMU
+        run: |
+          case "${{ matrix.arch }}" in
+            mips*) PKG=qemu-system-mips ;;
+            armv7|aarch64) PKG=qemu-system-arm ;;
+            x86_64) PKG=qemu-system-x86 ;;
+          esac
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends "$PKG" qemu-system-data
+
+      - uses: actions/cache@v4
+        with:
+          path: images
+          key: openwrt-${{ env.OPENWRT_VERSION }}-${{ matrix.arch }}
+
+      - name: Download the OpenWrt image
+        run: python3 ci/openwrt-vm.py download --arch ${{ matrix.arch }} --version "$OPENWRT_VERSION" --images images
+
+      - name: Install and run netprobe on OpenWrt
+        run: python3 ci/openwrt-vm.py test --arch ${{ matrix.arch }} --version "$OPENWRT_VERSION" --images images --binary bin/netprobe

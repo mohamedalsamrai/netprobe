@@ -91,7 +91,7 @@ pub async fn upload_pending(agent: &Agent, store: &Arc<Mutex<Store>>) -> Outcome
                 }
             }
             (401 | 403, _) => {
-                return failed(store, format!("token refused (HTTP {}): issue a new one in the dashboard and run `sudo netprobe set-token`", resp.status));
+                return failed(store, format!("token refused (HTTP {}): issue a new one in the dashboard and run `{}netprobe set-token`", resp.status, crate::service::SUDO));
             }
             (409, _) => return failed(store, "the token belongs to another netprobe installation: issue a new one in the dashboard".into()),
             (status, _) => {
@@ -125,10 +125,10 @@ pub fn token_path(agent: &Agent) -> Option<PathBuf> {
 
 fn read_token(agent: &Agent) -> Result<String, String> {
     let path = token_path(agent).ok_or("no data directory for the token file")?;
-    let token = std::fs::read_to_string(&path).map_err(|e| format!("no upload token in {} ({e}): run `sudo netprobe set-token`", path.display()))?;
+    let token = std::fs::read_to_string(&path).map_err(|e| format!("no upload token in {} ({e}): run `{}netprobe set-token`", path.display(), crate::service::SUDO))?;
     let token = token.trim().to_string();
     if token.is_empty() {
-        return Err(format!("{} is empty: run `sudo netprobe set-token`", path.display()));
+        return Err(format!("{} is empty: run `{}netprobe set-token`", path.display(), crate::service::SUDO));
     }
     Ok(token)
 }

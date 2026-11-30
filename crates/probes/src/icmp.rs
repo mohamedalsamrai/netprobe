@@ -1,5 +1,6 @@
 //! Unprivileged ICMP echo over SOCK_DGRAM + IPPROTO_ICMP. macOS allows this for any user;
-//! Linux allows it within net.ipv4.ping_group_range.
+//! Linux allows it within net.ipv4.ping_group_range, and root (as on an OpenWrt router,
+//! where that range leaves out even root) falls back to a raw socket.
 
 use std::collections::HashSet;
 use std::io;
@@ -55,7 +56,15 @@ pub struct SeriesOpts {
 }
 
 pub fn open_socket() -> io::Result<UdpSocket> {
-    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4))?;
+    let sock = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)) {
+        Ok(s) => s,
+        // a raw socket also returns the IPv4 header (parse_reply skips it) and every ICMP
+        // packet the machine receives (replies are matched on our token)
+        Err(e) if cfg!(target_os = "linux") && e.kind() == io::ErrorKind::PermissionDenied => {
+            Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4)).map_err(|_| e)?
+        }
+        Err(e) => return Err(e),
+    };
     sock.set_nonblocking(true)?;
     UdpSocket::from_std(sock.into())
 }

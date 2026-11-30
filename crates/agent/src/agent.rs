@@ -82,7 +82,8 @@ impl Agent {
         let ctx = self.platform.network_context();
         let network_id = self.identity.network_id(&ctx);
         let iface = ctx.interface.as_ref().map(|name| IfaceInfo {
-            kind: "lan".into(),
+            // a router measures its own WAN link; a computer sits behind a router on the LAN
+            kind: if self.platform.is_router() { "wan" } else { "lan" }.into(),
             link: ctx.link.map_or("other", |l| l.as_str()).into(),
             name: Some(name.clone()),
         });

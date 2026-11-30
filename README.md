@@ -1,6 +1,6 @@
 # netprobe
 
-A Rust background service that measures network quality on a schedule and stores the results locally. This version is macOS only; other platforms come in the next phase of the plan.
+A Rust background service that measures network quality on a schedule and stores the results locally. It runs on macOS and on OpenWrt routers (MIPS, MIPS64, ARMv7, AArch64 and x86_64, see [Routers](#routers-openwrt)). Other Linux systems can run it by hand; a systemd service comes later.
 
 ## Build
 
@@ -8,6 +8,8 @@ A Rust background service that measures network quality on a schedule and stores
 cargo build --release          # binary: target/release/netprobe (about 3 MB)
 cargo test                     # formula, storage and probe tests
 ```
+
+Router binaries are built by the `router builds` workflow with [cross](https://github.com/cross-rs/cross) (Docker), for example `cross +nightly build --release --target mips-unknown-linux-musl -p netprobe -Zbuild-std=std,panic_abort` (MIPS needs nightly Rust, which builds the standard library itself).
 
 ## Usage
 
@@ -45,6 +47,48 @@ sudo netprobe uninstall --purge
 
 The service runs as a dedicated hidden account (`_netprobe`), not as root. After editing the config, restart it with
 `sudo launchctl kickstart -k system/com.netprobe.agent`. To see the full default config with comments, run `netprobe config --default`.
+
+## Routers (OpenWrt)
+
+A router measures its own WAN link, with no Wi-Fi or home computer in between. The workflow [`router builds`](.github/workflows/router.yml) makes one static binary per CPU (no libraries needed, any OpenWrt release), runs the unit tests for each CPU under QEMU, then boots the official OpenWrt 24.10 image for that CPU in QEMU and installs, runs and removes netprobe on it ([`ci/openwrt-vm.py`](ci/openwrt-vm.py)). Download the binary from the run's artifacts.
+
+| Artifact | Rust target | Routers (`DISTRIB_ARCH` in /etc/openwrt_release) |
+| --- | --- | --- |
+| `netprobe-mips` | `mips-unknown-linux-musl` | Atheros/Qualcomm, e.g. older TP-Link (`mips_24kc`, big-endian) |
+| `netprobe-mipsel` | `mipsel-unknown-linux-musl` | MediaTek MT7621/MT7628 (`mipsel_24kc`) |
+| `netprobe-mips64` | `mips64-unknown-linux-muslabi64` | Cavium Octeon (`mips64_octeonplus`) |
+| `netprobe-armv7` | `armv7-unknown-linux-musleabihf` | 32-bit ARM, e.g. IPQ40xx, Marvell (`arm_cortex-a7…`, `arm_cortex-a9…`) |
+| `netprobe-aarch64` | `aarch64-unknown-linux-musl` | 64-bit ARM, e.g. MediaTek Filogic, Raspberry Pi (`aarch64_…`) |
+| `netprobe-x86_64` | `x86_64-unknown-linux-musl` | PCs and virtual machines (`x86_64`) |
+
+On the router, as root:
+
+```sh
+# from the computer first: scp -O netprobe root@192.168.1.1:/tmp/   (-O: OpenWrt has no SFTP server)
+chmod +x /tmp/netprobe
+/tmp/netprobe install          # copies itself to /usr/bin, writes /etc/netprobe/config.toml, starts the service
+netprobe set-token             # paste the token from the dashboard
+vi /etc/netprobe/config.toml   # [upload] url, [iperf] server, [ookla] ...
+/etc/init.d/netprobe restart
+netprobe status
+logread -e netprobe            # the service log
+netprobe uninstall --purge     # to remove it all
+```
+
+| What | Path |
+| --- | --- |
+| Binary | `/usr/bin/netprobe` |
+| Service | `/etc/init.d/netprobe` (procd; starts at boot, restarted if it stops) |
+| Config, database, token | `/etc/netprobe/` (on flash). `/lib/upgrade/keep.d/netprobe` keeps the config, identity and token across firmware upgrades |
+| Log | the system log: `logread -e netprobe` |
+
+What differs on a router:
+
+- **Root.** The service runs as root, as OpenWrt's own daemons do. Where Linux allows no unprivileged ping sockets, pings use a raw socket.
+- **The WAN.** Records say `iface.kind = "wan"`. The DNS probe uses the ISP's resolvers from `/tmp/resolv.conf.d/resolv.conf.auto`. The gateway is the ISP's next hop (for PPPoE, the far end of the link), so the backend stores pings to it as `upstream_ping` and never treats its silence as a fault at home.
+- **Speed tests.** Ookla publishes static Linux builds for x86_64, aarch64, armhf and armel, none for MIPS: put Ookla's `speedtest` in `/usr/bin` on the others, and on MIPS set `[throughput] enabled = false` and use iperf3 (`opkg install iperf3`). A small router CPU may not reach the plan's speed itself: compare with a faster agent before trusting high-speed results from a MIPS router.
+- **Space.** The install keeps two days of raw records (`raw_retention_days = 2`); records waiting for upload are kept longer. Check the free flash with `df -h /overlay` before installing: the build summary lists each binary's size. Routers with 8 MB of flash are too small.
+- **Household traffic.** The busy-link check watches the WAN, so speed tests run while the family uses the internet are flagged `link_busy`.
 
 ## The 13 metrics
 

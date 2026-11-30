@@ -26,6 +26,12 @@ pub struct Params {
     pub home: Option<PathBuf>,
 }
 
+#[cfg(target_os = "macos")]
+const INSTALL_HINT: &str = "brew install teamookla/speedtest/speedtest";
+// Ookla publishes static Linux builds for x86_64, aarch64, armhf and armel, none for MIPS
+#[cfg(not(target_os = "macos"))]
+const INSTALL_HINT: &str = "download Ookla's Linux build from https://www.speedtest.net/apps/cli and put `speedtest` in /usr/bin (there is none for MIPS: use [iperf] there)";
+
 pub const LICENSE_NOT_ACCEPTED: &str = "Ookla licence not accepted: run `speedtest` once to read its terms, then set accept_license = true under [ookla]";
 
 pub async fn run(p: &Params) -> SpeedtestData {
@@ -38,10 +44,7 @@ pub async fn run(p: &Params) -> SpeedtestData {
         return data;
     }
     let Some(binary) = resolve_binary(&p.binary) else {
-        data.error = Some(format!(
-            "Ookla Speedtest CLI not installed (looked for `{}`): brew install teamookla/speedtest/speedtest",
-            p.binary
-        ));
+        data.error = Some(format!("Ookla Speedtest CLI not installed (looked for `{}`): {INSTALL_HINT}", p.binary));
         return data;
     };
 

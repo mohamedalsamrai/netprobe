@@ -36,11 +36,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the agent in the foreground (launchd starts it this way)
+    /// Run the agent in the foreground (the service starts it this way)
     Run {
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Where to keep the database [default: ~/Library/Application Support/netprobe]
+        /// Where to keep the database [default: the per-user data directory]
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
@@ -86,15 +86,16 @@ enum Cmd {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
-    /// Install as a LaunchDaemon that starts with every boot (needs sudo)
+    /// Install as a service that starts with every boot: a LaunchDaemon on macOS, a procd
+    /// service on OpenWrt (needs root)
     Install,
-    /// Remove the LaunchDaemon (needs sudo)
+    /// Remove the service (needs root)
     Uninstall {
         /// Also delete the stored measurements and the service account
         #[arg(long)]
         purge: bool,
     },
-    /// Save the backend token for uploads, read from stdin (needs sudo)
+    /// Save the backend token for uploads, read from stdin (needs root)
     SetToken,
     /// Print the configuration in effect
     Config {
@@ -323,7 +324,7 @@ fn cmd_status(json: bool, data_dir: Option<PathBuf>) -> anyhow::Result<()> {
     }
     report::print_status(&status);
     if store.is_none() {
-        println!("\nno measurements yet. Start the service with `sudo netprobe install`, or try `netprobe once`.");
+        println!("\nno measurements yet. Start the service with `{}netprobe install`, or try `netprobe once`.", service::SUDO);
     }
     Ok(())
 }
@@ -403,7 +404,7 @@ fn cmd_set_token() -> anyhow::Result<()> {
     service::ensure_root()?;
     let dir = Path::new(paths::SYSTEM_DIR);
     if !dir.exists() {
-        bail!("netprobe is not installed yet: sudo netprobe install");
+        bail!("netprobe is not installed yet: {}netprobe install", service::SUDO);
     }
     if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         eprintln!("Paste the agent token from the dashboard (Admin → Issue token) and press Enter:");
@@ -420,14 +421,14 @@ fn cmd_set_token() -> anyhow::Result<()> {
         let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
         writeln!(f, "{token}")?;
     }
-    if let Some((uid, gid)) = service::lookup_user(paths::SERVICE_USER) {
-        service::chown(&tmp.to_string_lossy(), uid, gid)?;
+    if let Some((uid, gid)) = service::token_owner() {
+        std::os::unix::fs::chown(&tmp, Some(uid), Some(gid)).with_context(|| format!("chown {}", tmp.display()))?;
     }
     std::fs::rename(&tmp, &path)?;
     println!("saved the upload token to {} (readable only by the service)", path.display());
     let cfg = Config::load(&dir.join(paths::CONFIG_FILE)).unwrap_or_default();
     if cfg.upload.url.trim().is_empty() {
-        println!("uploading is still off: set [upload] url in the config, then sudo launchctl kickstart -k system/{}", paths::LABEL);
+        println!("uploading is still off: set [upload] url in the config, then {}", service::RESTART_HINT);
     } else {
         println!("the service uses it at its next upload (within {} s)", cfg.upload.interval_secs);
     }

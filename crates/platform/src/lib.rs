@@ -8,7 +8,12 @@ use std::time::Duration;
 #[cfg(target_os = "macos")]
 mod macos;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(any(target_os = "linux", test))]
+mod procfs;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod fallback;
 
 /// A borrowed OS socket handle, used to read per-connection TCP statistics.
@@ -26,7 +31,8 @@ pub struct TcpSockStats {
     pub tx_retrans_bytes: u64,
     pub rx_packets: u64,
     pub rx_bytes: u64,
-    pub rx_out_of_order_bytes: u64,
+    /// `None` where the OS does not count it (Linux counts packets, not bytes).
+    pub rx_out_of_order_bytes: Option<u64>,
     pub srtt_ms: f64,
 }
 
@@ -85,12 +91,19 @@ pub trait Platform: Send + Sync {
     fn is_metered(&self) -> bool;
     fn on_battery(&self) -> bool;
     fn uptime(&self) -> Option<Duration>;
+    /// Whether this machine is the router itself (OpenWrt), so the default route goes
+    /// straight to the ISP rather than to a router on the LAN.
+    fn is_router(&self) -> bool {
+        false
+    }
 }
 
 /// The implementation for the OS this binary was built for.
 pub fn current() -> Arc<dyn Platform> {
     #[cfg(target_os = "macos")]
     return Arc::new(macos::MacOs::new());
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    return Arc::new(linux::Linux::new());
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     return Arc::new(fallback::Unsupported);
 }

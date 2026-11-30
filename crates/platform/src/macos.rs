@@ -58,7 +58,7 @@ impl Platform for MacOs {
             tx_retrans_bytes: info.txretransmitbytes,
             rx_packets: info.rxpackets,
             rx_bytes: info.rxbytes,
-            rx_out_of_order_bytes: info.rxoutoforderbytes,
+            rx_out_of_order_bytes: Some(info.rxoutoforderbytes),
             srtt_ms: f64::from(info.srtt),
         })
     }

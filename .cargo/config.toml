@@ -1,0 +1,11 @@
+# Router builds link musl statically, so one binary runs on any OpenWrt release whatever
+# its C library. Rust's MIPS musl targets link dynamically unless told otherwise; the
+# other musl targets are static already.
+[target.mips-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.mipsel-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.mips64-unknown-linux-muslabi64]
+rustflags = ["-C", "target-feature=+crt-static"]

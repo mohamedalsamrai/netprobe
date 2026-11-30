@@ -9,12 +9,13 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::AsFd;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use portable_atomic::AtomicU64;
 use http_body_util::{BodyExt, Empty};
 use hyper::body::{Body, Frame, SizeHint};
 use hyper::client::conn::http1::{self, SendRequest};
@@ -375,7 +376,12 @@ async fn phase(dir: Dir, sh: &Arc<Shared>, cap: u64) -> PhaseResult {
         }
     };
     let rx_out_of_order_pct = match dir {
-        Dir::Down => stats::ratio_pct(sum(|s| s.rx_out_of_order_bytes), sum(|s| s.rx_bytes)),
+        // only when every connection reported it
+        Dir::Down => socks
+            .iter()
+            .map(|s| s.rx_out_of_order_bytes)
+            .sum::<Option<u64>>()
+            .and_then(|ooo| stats::ratio_pct(ooo as f64, sum(|s| s.rx_bytes))),
         Dir::Up => None,
     };
     let background_pct = iface_before.zip(iface_after).and_then(|(before, after)| {
