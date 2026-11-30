@@ -73,7 +73,8 @@ jobs:
           SDK=$(curl -fsS "$BASE/" | grep -o 'openwrt-sdk-[^"]*Linux-x86_64\.tar\.zst' | head -1)
           curl -fsSO "$BASE/$SDK"
           curl -fsS "$BASE/sha256sums" | grep -F "*$SDK" | sed 's/\*/ /' | sha256sum -c -
-          mkdir sdk && tar --zstd -xf "$SDK" -C sdk --wildcards '*/staging_dir/toolchain-*' && rm "$SDK"
+          # the compiler is a wrapper that runs with the libraries in staging_dir/host
+          mkdir sdk && tar --zstd -xf "$SDK" -C sdk --wildcards '*/staging_dir/*' && rm "$SDK"
 
           TC=$(ls -d "$PWD"/sdk/*/staging_dir/toolchain-*)
           GCC=$(ls "$TC"/bin/*-openwrt-linux-musl-gcc | head -1)
@@ -82,7 +83,9 @@ jobs:
           L=$(echo "$T" | tr '-' '_')
           U=$(echo "$L" | tr 'a-z' 'A-Z')
           # Rust's static musl build links libunwind; GCC's unwinder provides the same functions
-          mkdir unwind && ln -s "$("$GCC" -print-file-name=libgcc_eh.a)" unwind/libunwind.a
+          EH=$("$GCC" -print-file-name=libgcc_eh.a)
+          test -f "$EH"
+          mkdir unwind && ln -s "$EH" unwind/libunwind.a
           FLAGS="-C target-feature=+crt-static"
           if echo | "$GCC" -dM -E - | grep -q __mips_soft_float; then
             echo "the OpenWrt toolchain uses soft float"
@@ -148,7 +151,8 @@ jobs:
             x86_64) PKG=qemu-system-x86 ;;
           esac
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends "$PKG" qemu-system-data
+          # ipxe-qemu: the boot ROMs of the emulated network cards
+          sudo apt-get install -y -qq --no-install-recommends "$PKG" qemu-system-data ipxe-qemu
 
       - uses: actions/cache@v4
         with:

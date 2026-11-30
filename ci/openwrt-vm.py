@@ -140,10 +140,17 @@ def check(condition, message):
     print(f"\n[ok] {message}", flush=True)
 
 
-def json_of(text):
-    """The JSON document in a command's output (the console may add text around it)."""
-    start = min(i for i in (text.find("{"), text.find("[")) if i >= 0)
-    return json.loads(text[start:])
+def run_json(con, cmd, timeout=180):
+    """Runs a netprobe command and parses its JSON; its log lines (stderr) are kept apart
+    and shown only if something goes wrong."""
+    code, out = con.run(f"{cmd} 2>/tmp/stderr", timeout, ok=False)
+    try:
+        if code != 0:
+            raise RuntimeError(f"`{cmd}` failed with exit code {code}")
+        return json.loads(out)
+    except Exception:
+        con.run("cat /tmp/stderr")
+        raise
 
 
 def serve(directory):
@@ -176,8 +183,13 @@ def test(args):
         con.expect(r"Please press Enter to activate this console", BOOT_TIMEOUT)
         time.sleep(3)
         con.send("\n")
-        con.expect(r"root@OpenWrt", 60)
+        # the shell is there before the boot has finished: the host name may still be "(none)"
+        con.expect(r"root@[^\s:]+:[^\s#]*#", 60)
         con.run("dmesg -n 1")  # keep kernel messages off the console
+        code, _ = con.run("for i in $(seq 180); do [ -s /etc/config/network ] && "
+                          "ubus list network.interface.lan >/dev/null 2>&1 && break; sleep 1; done; "
+                          "ubus list network.interface.lan", timeout=300, ok=False)
+        check(code == 0, f"OpenWrt {args.version} booted on {args.arch}")
 
         # the WAN: OpenWrt's board files do not always give eth1 one on these virtual boards
         con.run("uci -q get network.wan >/dev/null || { uci set network.wan=interface; "
@@ -190,15 +202,13 @@ def test(args):
         _, out = con.run("/tmp/netprobe --version")
         check("netprobe" in out, f"the {args.arch} binary runs on OpenWrt {args.version}")
 
-        _, out = con.run("/tmp/netprobe status --json")
-        net = json_of(out)["network"]
+        net = run_json(con, "/tmp/netprobe status --json")["network"]
         check(net["gateway"] == "10.0.2.2" and net["interface"] not in (None, "br-lan"),
               f"default route found: {net['interface']} via {net['gateway']}")
         check(net["link"] == "ethernet", f"WAN link type: {net['link']}")
 
         con.run("printf '[latency]\\ncount = 10\\nspacing_ms = 100\\ntargets = [\"gateway\", \"1.1.1.1\", \"8.8.8.8\"]\\n' > /tmp/t.toml")
-        _, out = con.run("/tmp/netprobe once --probes latency,dns --json --config /tmp/t.toml", timeout=300)
-        records = json_of(out)
+        records = run_json(con, "/tmp/netprobe once --probes latency,dns --json --config /tmp/t.toml", timeout=300)
         latency = {r["target"]: r for r in records if r["probe"] == "latency"}
         check(set(latency) == {"gateway", "1.1.1.1", "8.8.8.8"}, f"pinged {sorted(latency)}")
         check(all(r.get("iface", {}).get("kind") == "wan" for r in records), "records say they come from a router (iface.kind = wan)")
@@ -212,26 +222,24 @@ def test(args):
         _, out = con.run("/tmp/netprobe install")
         check("installed" in out, "netprobe install set up the procd service")
         con.run("sleep 60", timeout=120)
-        _, out = con.run("netprobe status --json")
-        check(json_of(out)["service"].startswith("running"), f"service: {json_of(out)['service']}")
-        _, out = con.run("netprobe history --since 1h --limit 500 --json")
-        probes = {r["probe"] for r in json_of(out)}
+        service = run_json(con, "netprobe status --json")["service"]
+        check(service.startswith("running"), f"service: {service}")
+        probes = {r["probe"] for r in run_json(con, "netprobe history --since 1h --limit 500 --json")}
         check({"latency", "heartbeat"} <= probes, f"the service stored measurements: {sorted(probes)}")
         con.run("logread -e netprobe | tail -n 8")
 
         con.run("/etc/init.d/netprobe restart; sleep 5")
-        _, out = con.run("netprobe status --json")
-        check(json_of(out)["service"].startswith("running"), "the service restarts")
+        check(run_json(con, "netprobe status --json")["service"].startswith("running"), "the service restarts")
 
         con.run("netprobe uninstall --purge")
         con.run("[ ! -e /usr/bin/netprobe ] && [ ! -e /etc/netprobe ] && [ ! -e /etc/init.d/netprobe ]")
         check(True, "netprobe uninstall --purge removed everything")
         print(f"\nOpenWrt {args.version} on {args.arch}: all checks passed", flush=True)
     finally:
-        con.send("poweroff\n")
         try:
+            con.send("poweroff\n")
             con.proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
+        except (OSError, subprocess.TimeoutExpired):  # QEMU has stopped already, or hangs
             con.proc.kill()
         shutil.rmtree(work, ignore_errors=True)
 
