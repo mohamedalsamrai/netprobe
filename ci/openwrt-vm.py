@@ -169,7 +169,8 @@ def test(args):
 
     kernel = os.path.join(args.images, f"openwrt-{args.version}-{names[0]}")
     # eth0 is the LAN (cut off), eth1 the WAN: DHCP, DNS and internet through QEMU
-    cmd = qemu + ["-m", "256", "-nographic", "-no-reboot", "-kernel", kernel,
+    # -vga none: a router has no display, and the malta board's graphics card needs a ROM of its own
+    cmd = qemu + ["-m", "256", "-nographic", "-vga", "none", "-no-reboot", "-kernel", kernel,
                   "-nic", f"user,model={nic},restrict=on", "-nic", f"user,model={nic}"]
     if args.arch == "x86_64":
         rootfs = os.path.join(work, "rootfs.img")
