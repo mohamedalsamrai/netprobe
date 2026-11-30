@@ -1,0 +1,109 @@
+# Temporary: finds where the MIPS64 release binary gets its "Bus error".
+name: mips debug
+
+on:
+  push:
+    branches: [router-builds]
+    paths: [".github/workflows/mips-debug.yml"]
+
+permissions:
+  contents: read
+
+env:
+  OPENWRT_VERSION: "24.10.8"
+  RUST_NIGHTLY: nightly-2026-10-15
+  CARGO_PROFILE_RELEASE_STRIP: none
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+
+jobs:
+  bus-error:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rust-src --no-self-update
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user-static gdb-multiarch qemu-system-mips qemu-system-data ipxe-qemu >/dev/null
+          BASE="https://downloads.openwrt.org/releases/$OPENWRT_VERSION/targets/malta/be64"
+          SDK=$(curl -fsS "$BASE/" | grep -o 'openwrt-sdk-[^"]*Linux-x86_64\.tar\.zst' | head -1)
+          curl -fsSO "$BASE/$SDK"
+          curl -fsS "$BASE/sha256sums" | grep -F "*$SDK" | sed 's/\*/ /' | sha256sum -c -
+          mkdir sdk && tar --zstd -xf "$SDK" -C sdk --wildcards '*/staging_dir/*' && rm "$SDK"
+          TC=$(ls -d "$PWD"/sdk/*/staging_dir/toolchain-*)
+          GCC=$(ls "$TC"/bin/*-openwrt-linux-musl-gcc | head -1)
+          mkdir unwind && ln -s "$("$GCC" -print-file-name=libgcc_eh.a)" unwind/libunwind.a
+          L=mips64_unknown_linux_muslabi64; U=MIPS64_UNKNOWN_LINUX_MUSLABI64
+          {
+            echo "STAGING_DIR=$(dirname "$TC")"
+            echo "TOOLS=${GCC%gcc}"
+            echo "CC_$L=$GCC"
+            echo "AR_$L=${GCC%gcc}ar"
+            echo "CARGO_TARGET_${U}_LINKER=$GCC"
+            echo "CARGO_TARGET_${U}_RUSTFLAGS=-C target-feature=+crt-static,+soft-float -C link-self-contained=no -C link-arg=-static -C link-arg=-no-pie -L native=$PWD/unwind"
+            echo "CARGO_TARGET_${U}_RUNNER=qemu-mips64-static"
+            echo "BIN=$PWD/target/mips64-unknown-linux-muslabi64/release/netprobe"
+          } >> "$GITHUB_ENV"
+
+      - name: Release build with symbols
+        run: |
+          cargo +"$RUST_NIGHTLY" build --quiet --release --locked --target mips64-unknown-linux-muslabi64 -p netprobe -Zbuild-std=std,panic_abort 2>&1 | grep -v "soft-float\|^ = \|^ |\|^$" | tail -5
+          ls -la "$BIN"
+
+      - name: Same commands under QEMU user emulation
+        run: |
+          mkdir -p d && cp /dev/null d/config.toml
+          echo "== the service for 45 s"; timeout -s INT 45 qemu-mips64-static "$BIN" run --data-dir d --config d/config.toml 2>&1 | tail -8 || true
+          ls -la d
+          echo "== status"; qemu-mips64-static "$BIN" status --json --data-dir d > s.json 2> s.err; echo "exit $?"; head -c 300 s.json; tail -3 s.err
+          echo "== history"; qemu-mips64-static "$BIN" history --since 1h --limit 2 --json --data-dir d > h.json 2> h.err; echo "exit $?"; head -c 300 h.json; tail -3 h.err
+          if ! qemu-mips64-static "$BIN" status --json --data-dir d >/dev/null 2>&1; then
+            echo "== backtrace of status"
+            qemu-mips64-static -g 1234 "$BIN" status --json --data-dir d >/dev/null 2>&1 &
+            gdb-multiarch -batch -ex "set pagination off" -ex "target remote :1234" -ex continue -ex "bt 30" \
+              -ex "info registers" -ex "x/8i \$pc-16" "$BIN" 2>&1 | grep -v "^warning\|^Reading" | cut -c1-260 | tail -80
+          fi
+
+      - name: On OpenWrt, with the address of the crash
+        if: always()
+        run: |
+          python3 ci/openwrt-vm.py download --arch mips64 --version "$OPENWRT_VERSION" --images images
+          cat > vm-debug.py <<'EOF'
+          import importlib.util, os, re, shutil, subprocess, sys, tempfile, time
+          spec = importlib.util.spec_from_file_location("vm", "ci/openwrt-vm.py")
+          vm = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(vm)
+          version, full = os.environ["OPENWRT_VERSION"], os.environ["BIN"]
+          work = tempfile.mkdtemp()
+          subprocess.run([os.environ["TOOLS"] + "strip", "-o", work + "/netprobe", full], check=True)
+          port = vm.serve(work)
+          _, names = vm.files_for("mips64")
+          _, _, qemu, nic = vm.ARCHES["mips64"]
+          con = vm.Console(qemu + ["-m", "256", "-nographic", "-vga", "none", "-no-reboot",
+                                   "-kernel", f"images/openwrt-{version}-{names[0]}",
+                                   "-nic", f"user,model={nic},restrict=on", "-nic", f"user,model={nic}"])
+          con.expect("Please press Enter to activate this console", 600)
+          time.sleep(3)
+          con.send("\n")
+          con.expect(r"root@[^\s:]+:[^\s#]*#", 60)
+          con.run("dmesg -n 1")
+          con.run("for i in $(seq 180); do [ -s /etc/config/network ] && ubus list network.interface.lan >/dev/null 2>&1 && break; sleep 1; done", 300, ok=False)
+          con.run("for i in $(seq 90); do awk '$2==\"00000000\"' /proc/net/route | grep -q . && break; sleep 1; done", 200, ok=False)
+          con.run(f"wget -q -O /tmp/netprobe http://10.0.2.2:{port}/netprobe && chmod +x /tmp/netprobe")
+          con.run("echo 1 > /proc/sys/kernel/print-fatal-signals", ok=False)
+          con.run("/tmp/netprobe install", ok=False)
+          con.run("sleep 45", 120)
+          con.run("pidof netprobe; ls -la /etc/netprobe; mount | head -n 4; logread -e netprobe | tail -n 12", ok=False)
+          _, out = con.run("netprobe status --json > /tmp/s.json; echo status exit $?; dmesg | tail -n 60", ok=False)
+          addresses = re.findall(r"(?:epc|ra)\s*:\s*([0-9a-f]{16})", out)
+          con.send("poweroff\n")
+          try:
+              con.proc.wait(30)
+          except Exception:
+              con.proc.kill()
+          print("\n== crash addresses", addresses, flush=True)
+          if addresses:
+              subprocess.run([os.environ["TOOLS"] + "addr2line", "-Cfipe", full, *addresses])
+          EOF
+          python3 vm-debug.py
