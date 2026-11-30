@@ -117,6 +117,9 @@ jobs:
         run: |
           # the runner lets no group open ping sockets; Docker, which the cross tests use, lets every group
           sudo sysctl -qw net.ipv4.ping_group_range="0 2147483647"
+          # same optimisation as the shipped binary; but tests must unwind, and build-std
+          # cannot build a standard library for both ways of handling a panic
+          export CARGO_PROFILE_RELEASE_PANIC=unwind
           cargo +"$RUST_NIGHTLY" test --release --locked --target ${{ matrix.target }} --workspace -Zbuild-std
 
       # ── every CPU ─────────────────────────────────────────────────────────────────
