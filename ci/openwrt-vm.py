@@ -213,6 +213,17 @@ def test(args):
         check(set(latency) == {"gateway", "1.1.1.1", "8.8.8.8"}, f"pinged {sorted(latency)}")
         check(all(r.get("iface", {}).get("kind") == "wan" for r in records), "records say they come from a router (iface.kind = wan)")
         check(all(r["platform"].startswith(f"openwrt-{args.version}/") for r in records), f"platform: {records[0]['platform']}")
+        # QEMU answers pings to the gateway itself
+        _, groups = con.run("cat /proc/sys/net/ipv4/ping_group_range")
+        groups = " ".join(groups.split())
+        gw = latency["gateway"]
+        check(gw["method"] == "icmp" and gw["received"] > 0,
+              f"ICMP works: gateway {gw['received']}/{gw['sent']} (ping_group_range: {groups})")
+        con.run("echo '1 0' > /proc/sys/net/ipv4/ping_group_range")  # no ping sockets for anyone
+        raw = run_json(con, "/tmp/netprobe once --probes latency --json --config /tmp/t.toml", timeout=300)
+        gw = next(r for r in raw if r["target"] == "gateway")
+        check(gw["method"] == "icmp" and gw["received"] > 0, f"without ping sockets, root pings with a raw socket: {gw['received']}/{gw['sent']}")
+        con.run(f"echo '{groups}' > /proc/sys/net/ipv4/ping_group_range")
         # ICMP to the internet may be blocked on the CI machine; TCP timing is the fallback
         reached = [f"{t} by {latency[t]['method']}" for t in ("1.1.1.1", "8.8.8.8") if latency[t]["received"] > 0]
         check(reached, f"internet reached: {', '.join(reached)}")

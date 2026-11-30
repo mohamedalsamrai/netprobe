@@ -159,6 +159,15 @@ fn peer_address(ifname: &str) -> Option<Ipv4Addr> {
 mod tests {
     use super::*;
 
+    /// libc 0.2.190 and 0.2.191 get these wrong on MIPS64, which is why Cargo.toml pins an
+    /// older one. The standard library has its own copy of libc, fixed by the nightly
+    /// pinned in the workflow; the TCP tests of netprobe-probes cover that one.
+    #[cfg(any(target_arch = "mips", target_arch = "mips64"))]
+    #[test]
+    fn libc_has_the_mips_socket_constants() {
+        assert_eq!((libc::SOL_SOCKET, libc::SO_ERROR, libc::SO_REUSEADDR, libc::SOCK_STREAM), (0xffff, 0x1007, 0x4, 2));
+    }
+
     /// Runs on the build machine in CI and inside QEMU for each router CPU.
     #[test]
     fn reads_this_machine() {
