@@ -25,6 +25,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   OPENWRT_VERSION: "24.10.8"
+  # pinned: MIPS is a tier-3 target, so any nightly may break it
+  RUST_NIGHTLY: nightly-2026-11-30
 
 jobs:
   build:
@@ -66,7 +68,7 @@ jobs:
       - name: Rust nightly, QEMU user emulation and the OpenWrt toolchain
         if: ${{ matrix.sdk }}
         run: |
-          rustup toolchain install nightly --profile minimal --component rust-src --no-self-update
+          rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rust-src --no-self-update
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-user-static
           BASE="https://downloads.openwrt.org/releases/$OPENWRT_VERSION/targets/${{ matrix.sdk }}"
@@ -86,28 +88,33 @@ jobs:
           EH=$("$GCC" -print-file-name=libgcc_eh.a)
           test -f "$EH"
           mkdir unwind && ln -s "$EH" unwind/libunwind.a
-          FLAGS="-C target-feature=+crt-static"
-          if echo | "$GCC" -dM -E - | grep -q __mips_soft_float; then
-            echo "the OpenWrt toolchain uses soft float"
-            FLAGS="-C target-feature=+crt-static,+soft-float"
+          # Rust and the C code must agree on how floating-point numbers are passed, or
+          # calculations go wrong silently. OpenWrt uses soft float; so do Rust's 32-bit MIPS
+          # targets, but its MIPS64 target expects an FPU unless told otherwise.
+          if ! echo | "$GCC" -dM -E - | grep -q __mips_soft_float; then
+            echo "::error::expected a soft-float OpenWrt toolchain"
+            exit 1
           fi
+          FLAGS="-C target-feature=+crt-static"
+          if [ "${{ matrix.arch }}" = mips64 ]; then FLAGS="$FLAGS,+soft-float"; fi
           {
             echo "STAGING_DIR=$(dirname "$TC")"
             echo "CC_$L=$GCC"
             echo "AR_$L=$TC/bin/$PREFIX-ar"
             echo "CARGO_TARGET_${U}_LINKER=$GCC"
-            echo "CARGO_TARGET_${U}_RUSTFLAGS=$FLAGS -L native=$PWD/unwind"
+            # link-self-contained=no: take crt1.o and the like from OpenWrt's toolchain (Rust ships none for MIPS)
+            echo "CARGO_TARGET_${U}_RUSTFLAGS=$FLAGS -C link-self-contained=no -L native=$PWD/unwind"
             echo "CARGO_TARGET_${U}_RUNNER=qemu-${{ matrix.qemu }}-static"
           } >> "$GITHUB_ENV"
           "$GCC" --version | head -1
 
       - name: Build (OpenWrt toolchain)
         if: ${{ matrix.sdk }}
-        run: cargo +nightly build --release --locked --target ${{ matrix.target }} -p netprobe -Zbuild-std=std,panic_abort
+        run: cargo +"$RUST_NIGHTLY" build --release --locked --target ${{ matrix.target }} -p netprobe -Zbuild-std=std,panic_abort
 
       - name: Unit tests under QEMU (OpenWrt toolchain)
         if: ${{ matrix.sdk }}
-        run: cargo +nightly test --locked --target ${{ matrix.target }} --workspace -Zbuild-std
+        run: cargo +"$RUST_NIGHTLY" test --locked --target ${{ matrix.target }} --workspace -Zbuild-std
 
       # ── every CPU ─────────────────────────────────────────────────────────────────
       - name: Size

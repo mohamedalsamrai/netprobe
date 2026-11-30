@@ -9,7 +9,7 @@ cargo build --release          # binary: target/release/netprobe (about 3 MB)
 cargo test                     # formula, storage and probe tests
 ```
 
-Router binaries are built by the `router builds` workflow with [cross](https://github.com/cross-rs/cross) (Docker), for example `cross +nightly build --release --target mips-unknown-linux-musl -p netprobe -Zbuild-std=std,panic_abort` (MIPS needs nightly Rust, which builds the standard library itself).
+Router binaries are built by the `router builds` workflow: ARM and x86 in Docker with [cross](https://github.com/cross-rs/cross), for example `cross build --release --target aarch64-unknown-linux-musl -p netprobe`. Rust has no prebuilt standard library for MIPS and cross has no image for it, so MIPS is built with a pinned nightly Rust (which builds the standard library itself) and the C compiler from OpenWrt's SDK; the steps are in the workflow file.
 
 ## Usage
 
