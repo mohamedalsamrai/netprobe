@@ -102,8 +102,10 @@ jobs:
             echo "CC_$L=$GCC"
             echo "AR_$L=$TC/bin/$PREFIX-ar"
             echo "CARGO_TARGET_${U}_LINKER=$GCC"
-            # link-self-contained=no: take crt1.o and the like from OpenWrt's toolchain (Rust ships none for MIPS)
-            echo "CARGO_TARGET_${U}_RUSTFLAGS=$FLAGS -C link-self-contained=no -L native=$PWD/unwind"
+            # - link-self-contained=no: take crt1.o and the like from OpenWrt's toolchain (Rust ships none for MIPS)
+            # - -static -no-pie: Rust asks for a static PIE, which crashes at startup with this toolchain.
+            #   relocation-model=static is no way round it: 32-bit MIPS then runs, but MIPS64 still crashes.
+            echo "CARGO_TARGET_${U}_RUSTFLAGS=$FLAGS -C link-self-contained=no -C link-arg=-static -C link-arg=-no-pie -L native=$PWD/unwind"
             echo "CARGO_TARGET_${U}_RUNNER=qemu-${{ matrix.qemu }}-static"
           } >> "$GITHUB_ENV"
           "$GCC" --version | head -1
