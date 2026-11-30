@@ -32,8 +32,6 @@ DOWNLOADS = "https://downloads.openwrt.org/releases/{version}/targets/{target}/"
 ARCHES = {
     "mips": ("malta/be", "malta-be-vmlinux-initramfs.elf", ["qemu-system-mips", "-M", "malta"], "pcnet"),
     "mipsel": ("malta/le", "malta-le-vmlinux-initramfs.elf", ["qemu-system-mipsel", "-M", "malta"], "pcnet"),
-    "mips64": ("malta/be64", "malta-be64-vmlinux-initramfs.elf",
-               ["qemu-system-mips64", "-M", "malta", "-cpu", "MIPS64R2-generic"], "pcnet"),
     "armv7": ("armsr/armv7", "armsr-armv7-generic-initramfs-kernel.bin",
               ["qemu-system-arm", "-M", "virt,highmem=off", "-cpu", "cortex-a15"], "virtio-net-pci"),
     "aarch64": ("armsr/armv8", "armsr-armv8-generic-initramfs-kernel.bin",
@@ -43,7 +41,7 @@ ARCHES = {
 }
 X86_ROOTFS = "x86-64-generic-ext4-rootfs.img.gz"
 
-BOOT_TIMEOUT = 600  # mips64 is slow under emulation
+BOOT_TIMEOUT = 600  # emulation is slow, and CI machines vary
 
 
 def files_for(arch):

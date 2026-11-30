@@ -4,6 +4,10 @@
 # ARM and x86 build in Docker with cross. cross has no images for MIPS (a tier-3 target in
 # Rust, so nightly builds the standard library itself): MIPS builds with the C compiler and
 # musl from OpenWrt's own SDK for that CPU, the toolchain that builds the router's firmware.
+#
+# The unit tests run with the release profile, because that is what ships: a compiler bug
+# may show only in optimised code. One did on MIPS64, which is why it is not built here:
+# the README says more.
 name: router builds
 
 on:
@@ -14,7 +18,6 @@ on:
       - "ci/**"
       - "Cargo.toml"
       - "Cargo.lock"
-      - ".cargo/**"
       - ".github/workflows/router.yml"
   pull_request:
   workflow_dispatch:
@@ -25,9 +28,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   OPENWRT_VERSION: "24.10.8"
-  # Pinned: MIPS is a tier-3 target, so any nightly may break it. From late October 2026 the
-  # standard library uses libc 0.2.191, whose MIPS64 socket constants are wrong (Cargo.toml
-  # says more); this nightly has 0.2.189.
+  # pinned: MIPS is a tier-3 target, so any nightly may break it
   RUST_NIGHTLY: nightly-2026-10-15
 
 jobs:
@@ -42,8 +43,6 @@ jobs:
           - { arch: mips, target: mips-unknown-linux-musl, sdk: ath79/generic, qemu: mips }
           # MediaTek MT7621/MT7628 routers: little-endian
           - { arch: mipsel, target: mipsel-unknown-linux-musl, sdk: ramips/mt7621, qemu: mipsel }
-          # generic MIPS64r2 (runs on Cavium Octeon too)
-          - { arch: mips64, target: mips64-unknown-linux-muslabi64, sdk: malta/be64, qemu: mips64 }
           - { arch: armv7, target: armv7-unknown-linux-musleabihf }
           - { arch: aarch64, target: aarch64-unknown-linux-musl }
           - { arch: x86_64, target: x86_64-unknown-linux-musl }
@@ -64,7 +63,7 @@ jobs:
 
       - name: Unit tests under QEMU (cross)
         if: ${{ !matrix.sdk }}
-        run: cross +stable test --locked --target ${{ matrix.target }} --workspace
+        run: cross +stable test --release --locked --target ${{ matrix.target }} --workspace
 
       # ── MIPS: OpenWrt SDK toolchain, nightly Rust, QEMU user emulation ────────────
       - name: Rust nightly, QEMU user emulation and the OpenWrt toolchain
@@ -91,22 +90,19 @@ jobs:
           test -f "$EH"
           mkdir unwind && ln -s "$EH" unwind/libunwind.a
           # Rust and the C code must agree on how floating-point numbers are passed, or
-          # calculations go wrong silently. OpenWrt uses soft float; so do Rust's 32-bit MIPS
-          # targets, but its MIPS64 target expects an FPU unless told otherwise.
+          # calculations go wrong silently. OpenWrt uses soft float, and so do these Rust targets.
           if ! echo | "$GCC" -dM -E - | grep -q __mips_soft_float; then
             echo "::error::expected a soft-float OpenWrt toolchain"
             exit 1
           fi
           FLAGS="-C target-feature=+crt-static"
-          if [ "${{ matrix.arch }}" = mips64 ]; then FLAGS="$FLAGS,+soft-float"; fi
           {
             echo "STAGING_DIR=$(dirname "$TC")"
             echo "CC_$L=$GCC"
             echo "AR_$L=$TC/bin/$PREFIX-ar"
             echo "CARGO_TARGET_${U}_LINKER=$GCC"
             # - link-self-contained=no: take crt1.o and the like from OpenWrt's toolchain (Rust ships none for MIPS)
-            # - -static -no-pie: Rust asks for a static PIE, which crashes at startup with this toolchain.
-            #   relocation-model=static is no way round it: 32-bit MIPS then runs, but MIPS64 still crashes.
+            # - -static -no-pie: Rust asks for a static PIE, which crashes at startup with this toolchain
             echo "CARGO_TARGET_${U}_RUSTFLAGS=$FLAGS -C link-self-contained=no -C link-arg=-static -C link-arg=-no-pie -L native=$PWD/unwind"
             echo "CARGO_TARGET_${U}_RUNNER=qemu-${{ matrix.qemu }}-static"
           } >> "$GITHUB_ENV"
@@ -121,7 +117,7 @@ jobs:
         run: |
           # the runner lets no group open ping sockets; Docker, which the cross tests use, lets every group
           sudo sysctl -qw net.ipv4.ping_group_range="0 2147483647"
-          cargo +"$RUST_NIGHTLY" test --locked --target ${{ matrix.target }} --workspace -Zbuild-std
+          cargo +"$RUST_NIGHTLY" test --release --locked --target ${{ matrix.target }} --workspace -Zbuild-std
 
       # ── every CPU ─────────────────────────────────────────────────────────────────
       - name: Size
@@ -148,7 +144,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [mips, mipsel, mips64, armv7, aarch64, x86_64]
+        arch: [mips, mipsel, armv7, aarch64, x86_64]
     steps:
       - uses: actions/checkout@v4
 

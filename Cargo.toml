@@ -30,9 +30,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1.12", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-# 0.2.190 and 0.2.191 give MIPS64 the socket constants of other CPUs (SOL_SOCKET = 1, not
-# 0xffff), so socket options fail there. A test in crates/platform/src/linux.rs checks them.
-libc = "=0.2.189"
+libc = "0.2"
 portable-atomic = "1"
 rand = "0.9"
 rusqlite = { version = "0.41", features = ["bundled"] }

@@ -159,9 +159,8 @@ fn peer_address(ifname: &str) -> Option<Ipv4Addr> {
 mod tests {
     use super::*;
 
-    /// libc 0.2.190 and 0.2.191 get these wrong on MIPS64, which is why Cargo.toml pins an
-    /// older one. The standard library has its own copy of libc, fixed by the nightly
-    /// pinned in the workflow; the TCP tests of netprobe-probes cover that one.
+    /// MIPS numbers these differently from other CPUs. libc 0.2.190 and 0.2.191 get them
+    /// wrong on MIPS64; this catches it if that ever happens here.
     #[cfg(any(target_arch = "mips", target_arch = "mips64"))]
     #[test]
     fn libc_has_the_mips_socket_constants() {

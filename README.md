@@ -1,6 +1,6 @@
 # netprobe
 
-A Rust background service that measures network quality on a schedule and stores the results locally. It runs on macOS and on OpenWrt routers (MIPS, MIPS64, ARMv7, AArch64 and x86_64, see [Routers](#routers-openwrt)). Other Linux systems can run it by hand; a systemd service comes later.
+A Rust background service that measures network quality on a schedule and stores the results locally. It runs on macOS and on OpenWrt routers (MIPS, ARMv7, AArch64 and x86_64, see [Routers](#routers-openwrt)). Other Linux systems can run it by hand; a systemd service comes later.
 
 ## Build
 
@@ -56,10 +56,11 @@ A router measures its own WAN link, with no Wi-Fi or home computer in between. T
 | --- | --- | --- |
 | `netprobe-mips` | `mips-unknown-linux-musl` | Atheros/Qualcomm, e.g. older TP-Link (`mips_24kc`, big-endian) |
 | `netprobe-mipsel` | `mipsel-unknown-linux-musl` | MediaTek MT7621/MT7628 (`mipsel_24kc`) |
-| `netprobe-mips64` | `mips64-unknown-linux-muslabi64` | Cavium Octeon (`mips64_octeonplus`) |
 | `netprobe-armv7` | `armv7-unknown-linux-musleabihf` | 32-bit ARM, e.g. IPQ40xx, Marvell (`arm_cortex-a7…`, `arm_cortex-a9…`) |
 | `netprobe-aarch64` | `aarch64-unknown-linux-musl` | 64-bit ARM, e.g. MediaTek Filogic, Raspberry Pi (`aarch64_…`) |
 | `netprobe-x86_64` | `x86_64-unknown-linux-musl` | PCs and virtual machines (`x86_64`) |
+
+**There is no MIPS64 build** (Cavium Octeon, for example). It compiles and passes the debug unit tests, but the optimised binary crashes as soon as it opens its database: the compiler passes 32-bit numbers from Rust to C without clearing the upper half of the 64-bit register, as MIPS64 requires. SQLite received a text length of `0x0002000000000019` instead of 25 (nightly-2026-10-15; `opt-level` `z`, `s` and `1` crash). `opt-level = 2` happens to work, but the same fault could silently corrupt a measurement elsewhere. libc 0.2.190 and 0.2.191 also have wrong MIPS64 socket constants. 32-bit MIPS has neither problem. Before adding MIPS64, check both and run the release unit tests and the OpenWrt test on it.
 
 On the router, as root:
 
