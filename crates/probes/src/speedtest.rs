@@ -26,6 +26,11 @@ pub struct Params {
     pub home: Option<PathBuf>,
 }
 
+#[cfg(not(windows))]
+const INSTALL_HINT: &str = "brew install teamookla/speedtest/speedtest";
+#[cfg(windows)]
+const INSTALL_HINT: &str = r"download it from speedtest.net/apps/cli and put speedtest.exe in C:\ProgramData\netprobe\bin";
+
 pub const LICENSE_NOT_ACCEPTED: &str = "Ookla licence not accepted: run `speedtest` once to read its terms, then set accept_license = true under [ookla]";
 
 pub async fn run(p: &Params) -> SpeedtestData {
@@ -38,10 +43,7 @@ pub async fn run(p: &Params) -> SpeedtestData {
         return data;
     }
     let Some(binary) = resolve_binary(&p.binary) else {
-        data.error = Some(format!(
-            "Ookla Speedtest CLI not installed (looked for `{}`): brew install teamookla/speedtest/speedtest",
-            p.binary
-        ));
+        data.error = Some(format!("Ookla Speedtest CLI not installed (looked for `{}`): {INSTALL_HINT}", p.binary));
         return data;
     };
 
@@ -234,8 +236,10 @@ mod tests {
 
     #[test]
     fn explains_failures() {
-        use std::os::unix::process::ExitStatusExt;
-        let status = ExitStatus::from_raw(2 << 8);
+        #[cfg(unix)]
+        let status = std::os::unix::process::ExitStatusExt::from_raw(2 << 8);
+        #[cfg(windows)]
+        let status = std::os::windows::process::ExitStatusExt::from_raw(2);
         let stderr = r#"{"type":"log","timestamp":"2026-11-29T10:00:00Z","message":"Configuration - Couldn't resolve host name (HostNotFoundException)","level":"error"}"#;
         assert!(failure(status, "", stderr).contains("Couldn't resolve host name"));
         let python = "usage: speedtest [-h]\nspeedtest: error: unrecognized arguments: --format=json --progress=no";

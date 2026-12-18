@@ -2,7 +2,6 @@
 //! grouped per network without storing raw MAC addresses.
 
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::Context;
@@ -32,12 +31,7 @@ impl Identity {
             return serde_json::from_str(&text).with_context(|| format!("invalid {}", path.display()));
         }
         let id = Self::generate();
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .with_context(|| format!("create {}", path.display()))?;
+        let mut f = crate::service::create_private(&path).with_context(|| format!("create {}", path.display()))?;
         f.write_all(serde_json::to_string_pretty(&id)?.as_bytes())?;
         Ok(id)
     }

@@ -34,8 +34,21 @@ struct RunError {
 }
 
 /// Folders searched for a bare program name in addition to PATH: launchd gives services
-/// a minimal PATH that leaves out Homebrew.
-const EXTRA_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/usr/sbin"];
+/// a minimal PATH that leaves out Homebrew, and a Windows service sees only the system PATH.
+fn extra_dirs() -> Vec<PathBuf> {
+    #[cfg(not(windows))]
+    return ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/usr/sbin"].iter().map(PathBuf::from).collect();
+    #[cfg(windows)]
+    {
+        let env = |k: &str, rest: &str| std::env::var_os(k).map(|v| PathBuf::from(v).join(rest));
+        // next to netprobe.exe, then netprobe's own bin folder, then Chocolatey and iperf3's usual folder
+        let here = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
+        [here, env("ProgramData", r"netprobe\bin"), env("ProgramData", r"chocolatey\bin"), env("ProgramFiles", "iperf3")]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+}
 
 pub async fn run(p: &Params) -> Outcome {
     let mut data = IperfData {
@@ -134,16 +147,18 @@ fn parse(json: &Value) -> Result<(IperfDirection, u64, Option<String>), RunError
     Ok((dir, u(sent, "bytes").unwrap_or(recv_bytes), version))
 }
 
-/// A path is used as is; a bare name is searched in PATH and then in `EXTRA_DIRS`.
+/// A path is used as is; a bare name is searched in PATH and then in `extra_dirs()`.
+/// On Windows `.exe` is added to a name that has no extension.
 pub(crate) fn resolve_binary(name: &str) -> Option<PathBuf> {
-    if name.contains('/') {
+    if name.contains('/') || (cfg!(windows) && name.contains('\\')) {
         let p = PathBuf::from(name);
         return p.is_file().then_some(p);
     }
+    let file = if cfg!(windows) && Path::new(name).extension().is_none() { format!("{name}.exe") } else { name.to_string() };
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
-        .chain(EXTRA_DIRS.iter().map(PathBuf::from))
-        .map(|dir| dir.join(name))
+        .chain(extra_dirs())
+        .map(|dir| dir.join(&file))
         .find(|p| p.is_file())
 }
 

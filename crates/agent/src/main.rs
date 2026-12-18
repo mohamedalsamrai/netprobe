@@ -8,8 +8,6 @@ mod scheduler;
 mod service;
 mod upload;
 
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -19,7 +17,6 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use netprobe_core::Config;
 use netprobe_storage::{RecordQuery, Store};
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
@@ -40,9 +37,12 @@ enum Cmd {
     Run {
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Where to keep the database [default: ~/Library/Application Support/netprobe]
+        /// Where to keep the database [default: ~/Library/Application Support/netprobe, or %LOCALAPPDATA%\netprobe on Windows]
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        /// Started by the Windows Service Control Manager (`netprobe install` sets this)
+        #[arg(long, hide = true)]
+        service: bool,
     },
     /// Run the probes once and print the results (nothing is stored)
     Once {
@@ -86,15 +86,15 @@ enum Cmd {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
-    /// Install as a LaunchDaemon that starts with every boot (needs sudo)
+    /// Install as a service that starts with every boot (needs administrator rights)
     Install,
-    /// Remove the LaunchDaemon (needs sudo)
+    /// Remove the service (needs administrator rights)
     Uninstall {
         /// Also delete the stored measurements and the service account
         #[arg(long)]
         purge: bool,
     },
-    /// Save the backend token for uploads, read from stdin (needs sudo)
+    /// Save the backend token for uploads, read from stdin (needs administrator rights)
     SetToken,
     /// Print the configuration in effect
     Config {
@@ -139,14 +139,20 @@ fn main() -> ExitCode {
     report::init_local_offset();
     let cli = Cli::parse();
     let default_level = if matches!(cli.command, Cmd::Run { .. }) { "info" } else { "warn" };
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_env("NETPROBE_LOG").unwrap_or_else(|_| EnvFilter::new(default_level)))
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-        .init();
+    let filter = EnvFilter::try_from_env("NETPROBE_LOG").unwrap_or_else(|_| EnvFilter::new(default_level));
+    // a Windows service has no stderr, so it writes its own log (launchd redirects ours)
+    match service_log(&cli.command) {
+        Some(file) => tracing_subscriber::fmt().with_env_filter(filter).with_writer(Mutex::new(file)).with_ansi(false).init(),
+        None => tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+            .init(),
+    }
 
     let result = match cli.command {
-        Cmd::Run { config, data_dir } => cmd_run(config, data_dir),
+        Cmd::Run { config, data_dir, service: false } => run_agent(config, data_dir, shutdown_signal()),
+        Cmd::Run { config, data_dir, service: true } => run_service(config, data_dir),
         Cmd::Once { probes, quick, cap_mb, json, config } => cmd_once(probes, quick, cap_mb, json, config),
         Cmd::Status { json, data_dir } => cmd_status(json, data_dir),
         Cmd::History { probe, target, since, limit, hourly, json, data_dir } => {
@@ -170,9 +176,49 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread().worker_threads(WORKER_THREADS).enable_all().build()?)
 }
 
-fn cmd_run(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> anyhow::Result<()> {
+/// The log file for `run --service`, appended to.
+fn service_log(cmd: &Cmd) -> Option<std::fs::File> {
+    if !matches!(cmd, Cmd::Run { service: true, .. }) {
+        return None;
+    }
+    let dir = paths::log_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::OpenOptions::new().create(true).append(true).open(dir.join("netprobe.log")).ok()
+}
+
+#[cfg(windows)]
+fn run_service(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> anyhow::Result<()> {
+    service::run_service(config, data_dir)
+}
+
+#[cfg(not(windows))]
+fn run_service(_config: Option<PathBuf>, _data_dir: Option<PathBuf>) -> anyhow::Result<()> {
+    bail!("--service is only used on Windows; launchd runs `netprobe run`")
+}
+
+/// Ctrl-C, or SIGTERM from launchd.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Runs the agent until `stop` completes.
+pub(crate) fn run_agent(config: Option<PathBuf>, data_dir: Option<PathBuf>, stop: impl Future<Output = ()>) -> anyhow::Result<()> {
     // results must stay readable by `netprobe status` run as another user
-    unsafe { libc::umask(0o022) };
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(0o022)
+    };
     let data_dir = data_dir.unwrap_or_else(paths::user_dir);
     std::fs::create_dir_all(&data_dir).with_context(|| format!("create {}", data_dir.display()))?;
     let config_path = config.unwrap_or_else(|| data_dir.join(paths::CONFIG_FILE));
@@ -191,15 +237,11 @@ fn cmd_run(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> anyhow::Result
         );
         let (stop_tx, stop_rx) = watch::channel(false);
         let scheduler = tokio::spawn(scheduler::run(agent, Arc::new(Mutex::new(store)), stop_rx));
-        let mut term = signal(SignalKind::terminate())?;
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        }
+        stop.await;
         tracing::info!("stopping");
         let _ = stop_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(8), scheduler).await;
-        Ok(())
+        anyhow::Ok(())
     })
 }
 
@@ -255,7 +297,7 @@ fn cmd_once(probes: Vec<Probe>, quick: bool, cap_mb: Option<u64>, json: bool, co
                         records.push(agent.tcp_system_record(prev, cur, started.elapsed()));
                     }
                 }
-                None => eprintln!("system TCP counters are only readable by root on macOS"),
+                None => eprintln!("system TCP counters are not readable here (macOS allows only root)"),
             }
         }
         if json {
@@ -323,7 +365,7 @@ fn cmd_status(json: bool, data_dir: Option<PathBuf>) -> anyhow::Result<()> {
     }
     report::print_status(&status);
     if store.is_none() {
-        println!("\nno measurements yet. Start the service with `sudo netprobe install`, or try `netprobe once`.");
+        println!("\nno measurements yet. Start the service with {}, or try `netprobe once`.", paths::admin_cmd("install"));
     }
     Ok(())
 }
@@ -401,9 +443,9 @@ fn upload_status(cfg: &Config, store: Option<&Store>) -> Option<report::UploadRo
 /// read from stdin, never from the command line, so it does not show up in `ps`.
 fn cmd_set_token() -> anyhow::Result<()> {
     service::ensure_root()?;
-    let dir = Path::new(paths::SYSTEM_DIR);
+    let dir = &paths::system_dir();
     if !dir.exists() {
-        bail!("netprobe is not installed yet: sudo netprobe install");
+        bail!("netprobe is not installed yet: run {}", paths::admin_cmd("install"));
     }
     if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         eprintln!("Paste the agent token from the dashboard (Admin → Issue token) and press Enter:");
@@ -416,18 +458,12 @@ fn cmd_set_token() -> anyhow::Result<()> {
     }
     let path = dir.join(paths::TOKEN_FILE);
     let tmp = dir.join(format!("{}.new", paths::TOKEN_FILE));
-    {
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        writeln!(f, "{token}")?;
-    }
-    if let Some((uid, gid)) = service::lookup_user(paths::SERVICE_USER) {
-        service::chown(&tmp.to_string_lossy(), uid, gid)?;
-    }
+    service::write_token(&tmp, token)?;
     std::fs::rename(&tmp, &path)?;
     println!("saved the upload token to {} (readable only by the service)", path.display());
     let cfg = Config::load(&dir.join(paths::CONFIG_FILE)).unwrap_or_default();
     if cfg.upload.url.trim().is_empty() {
-        println!("uploading is still off: set [upload] url in the config, then sudo launchctl kickstart -k system/{}", paths::LABEL);
+        println!("uploading is still off: set [upload] url in the config, then {}", paths::restart_hint());
     } else {
         println!("the service uses it at its next upload (within {} s)", cfg.upload.interval_secs);
     }

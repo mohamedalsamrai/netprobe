@@ -8,7 +8,10 @@ use std::time::Duration;
 #[cfg(target_os = "macos")]
 mod macos;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+mod windows;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod fallback;
 
 /// A borrowed OS socket handle, used to read per-connection TCP statistics.
@@ -71,7 +74,7 @@ pub struct NetworkContext {
 }
 
 pub trait Platform: Send + Sync {
-    /// e.g. "macos-26.4.1/aarch64"
+    /// e.g. "macos-26.4.1/aarch64" or "windows-10.0.26100/x86_64"
     fn name(&self) -> String;
     fn socket_tcp_stats(&self, sock: SockRef<'_>) -> Option<TcpSockStats>;
     fn system_tcp_counters(&self) -> Option<TcpCounters>;
@@ -91,6 +94,8 @@ pub trait Platform: Send + Sync {
 pub fn current() -> Arc<dyn Platform> {
     #[cfg(target_os = "macos")]
     return Arc::new(macos::MacOs::new());
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return Arc::new(windows::Windows::new());
+    #[cfg(not(any(target_os = "macos", windows)))]
     return Arc::new(fallback::Unsupported);
 }

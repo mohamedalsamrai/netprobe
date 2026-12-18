@@ -48,6 +48,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "1"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"
+windows = { version = "0.101", default-features = false, features = ["std"] }
+windows-service = "0.8"
 
 [profile.release]
 opt-level = "z"
