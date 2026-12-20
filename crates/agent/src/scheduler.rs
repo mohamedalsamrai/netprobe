@@ -413,7 +413,7 @@ async fn heartbeat_loop(agent: Arc<Agent>, store: SharedStore, mut shutdown: wat
 
 async fn tcp_system_loop(agent: Arc<Agent>, store: SharedStore, mut shutdown: watch::Receiver<bool>) {
     let Some(mut prev) = agent.platform.system_tcp_counters() else {
-        tracing::info!("system TCP counters are not readable (macOS needs root); per-test retransmissions are still measured");
+        tracing::info!("system TCP counters are not readable (macOS allows only root); per-test retransmissions are still measured");
         return;
     };
     let mut prev_at = Instant::now();

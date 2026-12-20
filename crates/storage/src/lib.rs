@@ -91,7 +91,7 @@ impl Store {
         }
         // WAL readers need the -shm file; when the service is stopped it is gone and a
         // reader without write access to the directory cannot create it
-        let uri = format!("file:{}?immutable=1", path.display());
+        let uri = format!("{}?immutable=1", file_uri(path));
         let conn = Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)
             .with_context(|| format!("open {}", path.display()))?;
         Ok(Self { conn })
@@ -334,6 +334,30 @@ fn summarize_hour(hour_ms: i64, records: &[Record]) -> Vec<HourlyRow> {
         .collect()
 }
 
+/// `path` as an SQLite URI: `?`, `#`, `%` and spaces escaped; on Windows forward slashes
+/// and `file:///C:/…` as SQLite expects.
+fn file_uri(path: &Path) -> String {
+    let mut p = path.display().to_string();
+    if cfg!(windows) {
+        p = p.replace('\\', "/");
+        if !p.starts_with('/') {
+            p.insert(0, '/');
+        }
+    }
+    // an empty authority keeps a drive letter out of the host part: file:///C:/…
+    let mut out = String::from(if cfg!(windows) { "file://" } else { "file:" });
+    for c in p.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            ' ' => out.push_str("%20"),
+            '?' => out.push_str("%3f"),
+            '#' => out.push_str("%23"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,6 +471,22 @@ mod tests {
         let (d, mut s) = temp_db();
         s.insert_all(&[latency("1", 1_000, 10.0)]).unwrap();
         let ro = Store::open_read_only(&d.path.join("t.db")).unwrap();
+        assert_eq!(ro.query(&RecordQuery::default()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn read_only_open_after_the_writer_closed() {
+        // the writer is gone, so there is no -shm file and the immutable URI is used;
+        // the space checks that the path is escaped
+        let d = tempdir::Dir::new();
+        let dir = d.path.join("with space");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+        {
+            let mut s = Store::open(&path).unwrap();
+            s.insert_all(&[latency("1", 1_000, 10.0)]).unwrap();
+        }
+        let ro = Store::open_read_only(&path).unwrap();
         assert_eq!(ro.query(&RecordQuery::default()).unwrap().len(), 1);
     }
 

@@ -24,3 +24,11 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_System_Threading",
+]

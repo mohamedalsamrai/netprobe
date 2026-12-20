@@ -1,15 +1,23 @@
 //! Unprivileged ICMP echo over SOCK_DGRAM + IPPROTO_ICMP. macOS allows this for any user;
-//! Linux allows it within net.ipv4.ping_group_range.
+//! Linux allows it within net.ipv4.ping_group_range. Windows has no datagram ICMP
+//! sockets, so there each echo goes through IcmpSendEcho (any user may call it) on a
+//! blocking thread; see `windows_echo`.
 
+#[cfg(not(windows))]
 use std::collections::HashSet;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
+#[cfg(not(windows))]
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+#[cfg(not(windows))]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+#[cfg(not(windows))]
 use socket2::{Domain, Protocol, Socket, Type};
+#[cfg(not(windows))]
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
@@ -54,6 +62,7 @@ pub struct SeriesOpts {
     pub stop: Option<Arc<AtomicBool>>,
 }
 
+#[cfg(not(windows))]
 pub fn open_socket() -> io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4))?;
     sock.set_nonblocking(true)?;
@@ -61,6 +70,7 @@ pub fn open_socket() -> io::Result<UdpSocket> {
 }
 
 /// Sends echo requests to `target` at a fixed spacing and collects the replies.
+#[cfg(not(windows))]
 pub async fn ping_series(target: Ipv4Addr, opts: &SeriesOpts) -> io::Result<Series> {
     let sock = open_socket()?;
     let ident: u16 = rand::random();
@@ -141,6 +151,112 @@ pub async fn ping_series(target: Ipv4Addr, opts: &SeriesOpts) -> io::Result<Seri
     Ok(series)
 }
 
+/// Windows: one IcmpSendEcho per probe, each on a blocking thread so the sends keep their
+/// spacing while earlier probes wait for replies. The RTT is timed around the call with
+/// the high-resolution clock (the reply's own RoundTripTime is in whole milliseconds).
+/// Duplicates cannot be seen through this API, so `duplicates` stays 0.
+#[cfg(windows)]
+pub async fn ping_series(target: Ipv4Addr, opts: &SeriesOpts) -> io::Result<Series> {
+    // fail early (and fall back to TCP) if ICMP is unavailable
+    windows_echo::Handle::open()?;
+    let token: u32 = rand::random();
+    let wait = opts.timeout + opts.late_grace;
+    let mut set = tokio::task::JoinSet::new();
+    let mut next = Instant::now();
+    let mut seq: u16 = 0;
+    loop {
+        if opts.count.is_some_and(|c| seq >= c) || seq == u16::MAX {
+            break;
+        }
+        if opts.stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+            break;
+        }
+        tokio::time::sleep_until(next).await;
+        let s = seq;
+        set.spawn_blocking(move || windows_echo::echo(target, s, token, wait).map(|rtt| (s, rtt)));
+        seq += 1;
+        next += opts.spacing;
+    }
+    let mut series = Series { sent: u32::from(seq), ..Default::default() };
+    while let Some(done) = set.join_next().await {
+        if let Ok(Some((seq, rtt))) = done {
+            series.replies.push(Reply { seq, rtt, late: rtt > opts.timeout });
+        }
+    }
+    Ok(series)
+}
+
+#[cfg(windows)]
+mod windows_echo {
+    use std::io;
+    use std::mem::size_of;
+    use std::net::Ipv4Addr;
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::NetworkManagement::IpHelper::{ICMP_ECHO_REPLY, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho};
+
+    use super::{MAGIC, PACKET_LEN};
+
+    /// ICMP payload: the 64 byte packet minus the 8 byte header Windows adds.
+    const PAYLOAD_LEN: usize = PACKET_LEN - 8;
+
+    pub struct Handle(HANDLE);
+
+    impl Handle {
+        pub fn open() -> io::Result<Self> {
+            unsafe { IcmpCreateFile() }.map(Self).map_err(|e| io::Error::other(e.to_string()))
+        }
+    }
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            let _ = unsafe { IcmpCloseHandle(self.0) };
+        }
+    }
+
+    /// Sends one echo and waits up to `wait` for its reply.
+    pub fn echo(target: Ipv4Addr, seq: u16, token: u32, wait: Duration) -> Option<Duration> {
+        let handle = Handle::open().ok()?;
+        let payload = payload(seq, token);
+        let mut reply = vec![0u64; (size_of::<ICMP_ECHO_REPLY>() + PAYLOAD_LEN + 64).div_ceil(8)];
+        let timeout = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX).max(1);
+        let start = Instant::now();
+        let n = unsafe {
+            IcmpSendEcho(
+                handle.0,
+                u32::from_ne_bytes(target.octets()),
+                payload.as_ptr().cast(),
+                PAYLOAD_LEN as u16,
+                None,
+                reply.as_mut_ptr().cast(),
+                (reply.len() * 8) as u32,
+                timeout,
+            )
+        };
+        let rtt = start.elapsed();
+        if n == 0 {
+            return None;
+        }
+        let r = unsafe { &*(reply.as_ptr() as *const ICMP_ECHO_REPLY) };
+        // IP_SUCCESS = 0; anything else is an ICMP error (unreachable, TTL expired, …)
+        if r.Status != 0 || r.Address != u32::from_ne_bytes(target.octets()) {
+            return None;
+        }
+        let data = unsafe { std::slice::from_raw_parts(r.Data as *const u8, usize::from(r.DataSize)) };
+        (data == payload.as_slice()).then_some(rtt)
+    }
+
+    pub(super) fn payload(seq: u16, token: u32) -> [u8; PAYLOAD_LEN] {
+        let mut p = [0u8; PAYLOAD_LEN];
+        p[0..8].copy_from_slice(MAGIC);
+        p[8..12].copy_from_slice(&token.to_be_bytes());
+        p[12..14].copy_from_slice(&seq.to_be_bytes());
+        p
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
 fn echo_request(ident: u16, seq: u16, token: u32) -> [u8; PACKET_LEN] {
     let mut p = [0u8; PACKET_LEN];
     p[0] = ECHO_REQUEST;
@@ -154,6 +270,7 @@ fn echo_request(ident: u16, seq: u16, token: u32) -> [u8; PACKET_LEN] {
 }
 
 /// Returns the sequence number if `buf` is a reply to one of our requests.
+#[cfg_attr(windows, allow(dead_code))]
 /// macOS includes the IPv4 header on datagram ICMP sockets, Linux does not, and Linux
 /// rewrites the identifier, so replies are matched on the payload token instead.
 fn parse_reply(buf: &[u8], token: u32) -> Option<u16> {
@@ -171,6 +288,7 @@ fn parse_reply(buf: &[u8], token: u32) -> Option<u16> {
     Some(u16::from_be_bytes([p[6], p[7]]))
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = data
         .chunks(2)

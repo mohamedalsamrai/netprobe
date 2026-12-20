@@ -4,7 +4,6 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{AsFd, OwnedFd};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,6 +18,27 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
+
+/// An owned duplicate of a socket handle (a file descriptor on Unix, a SOCKET on Windows).
+#[cfg(unix)]
+pub type OwnedSock = std::os::fd::OwnedFd;
+#[cfg(windows)]
+pub type OwnedSock = std::os::windows::io::OwnedSocket;
+
+fn duplicate(tcp: &TcpStream) -> io::Result<OwnedSock> {
+    #[cfg(unix)]
+    return std::os::fd::AsFd::as_fd(tcp).try_clone_to_owned();
+    #[cfg(windows)]
+    return std::os::windows::io::AsSocket::as_socket(tcp).try_clone_to_owned();
+}
+
+/// Borrows a duplicated socket for the platform layer.
+pub fn sock_ref(sock: &OwnedSock) -> netprobe_platform::SockRef<'_> {
+    #[cfg(unix)]
+    return std::os::fd::AsFd::as_fd(sock);
+    #[cfg(windows)]
+    return std::os::windows::io::AsSocket::as_socket(sock);
+}
 
 pub const USER_AGENT: &str = concat!("netprobe/", env!("CARGO_PKG_VERSION"));
 
@@ -77,7 +97,7 @@ pub struct Connected {
     pub stream: NetStream,
     /// A duplicate of the socket, so kernel TCP stats can be read even after the HTTP
     /// layer has dropped its copy.
-    pub sock: OwnedFd,
+    pub sock: OwnedSock,
     pub tcp: Duration,
     pub tls: Option<Duration>,
     pub tls_version: Option<String>,
@@ -91,7 +111,7 @@ pub async fn connect(addr: SocketAddr, host: &str, tls: Option<&Arc<ClientConfig
     let tcp = TcpStream::connect(addr).await.with_context(|| format!("connect {addr}"))?;
     let t1 = Instant::now();
     tcp.set_nodelay(true)?;
-    let sock = tcp.as_fd().try_clone_to_owned()?;
+    let sock = duplicate(&tcp)?;
     let Some(cfg) = tls else {
         return Ok(Connected {
             stream: NetStream::Plain(tcp),

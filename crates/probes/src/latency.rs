@@ -56,24 +56,47 @@ pub async fn measure(addr: Ipv4Addr, tcp_port: u16, p: &LatencyParams) -> Latenc
     }
 }
 
-/// Times `count` TCP handshakes. A refused connection still costs exactly one round trip.
+/// Times `count` TCP handshakes. A refused connection still costs exactly one round trip,
+/// except on Windows, which answers an RST by sending the SYN again twice and reports the
+/// refusal only after about 2 s. There a refused attempt is left out of the series
+/// (neither a reply nor a loss), and the wait is long enough to see the refusal.
 async fn tcp_series(addr: SocketAddr, count: u16, spacing: Duration, timeout: Duration) -> Series {
+    enum Attempt {
+        Reply(Reply),
+        Lost,
+        Unmeasured,
+    }
+    let wait = if cfg!(windows) { timeout.max(Duration::from_millis(3500)) } else { timeout };
     let mut set = JoinSet::new();
     for seq in 0..count {
         set.spawn(async move {
             tokio::time::sleep(spacing * u32::from(seq)).await;
             let start = Instant::now();
-            match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
-                Ok(Ok(_)) => Some(Reply { seq, rtt: start.elapsed(), late: false }),
+            match tokio::time::timeout(wait, TcpStream::connect(addr)).await {
+                Ok(Ok(_)) if start.elapsed() <= timeout => Attempt::Reply(Reply { seq, rtt: start.elapsed(), late: false }),
                 Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                    Some(Reply { seq, rtt: start.elapsed(), late: false })
+                    if cfg!(windows) {
+                        Attempt::Unmeasured
+                    } else {
+                        Attempt::Reply(Reply { seq, rtt: start.elapsed(), late: false })
+                    }
                 }
-                _ => None,
+                _ => Attempt::Lost,
             }
         });
     }
-    let replies = set.join_all().await.into_iter().flatten().collect();
-    Series { sent: u32::from(count), replies, duplicates: 0 }
+    let mut series = Series::default();
+    for attempt in set.join_all().await {
+        match attempt {
+            Attempt::Reply(r) => {
+                series.sent += 1;
+                series.replies.push(r);
+            }
+            Attempt::Lost => series.sent += 1,
+            Attempt::Unmeasured => {}
+        }
+    }
+    series
 }
 
 pub fn to_data(method: &str, addr: Ipv4Addr, s: &Series) -> LatencyData {
@@ -177,7 +200,12 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         let s = tcp_series(SocketAddr::from(([127, 0, 0, 1], port)), 3, Duration::from_millis(5), Duration::from_secs(1)).await;
-        assert_eq!(s.sent, 3);
-        assert_eq!(s.replies.len(), 3);
+        if cfg!(windows) {
+            // the refusal arrives after Windows' SYN retries, so it says nothing about RTT
+            assert_eq!((s.sent, s.replies.len()), (0, 0));
+        } else {
+            assert_eq!(s.sent, 3);
+            assert_eq!(s.replies.len(), 3);
+        }
     }
 }

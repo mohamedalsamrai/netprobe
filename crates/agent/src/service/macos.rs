@@ -1,44 +1,46 @@
-//! `netprobe install` / `uninstall`: a LaunchDaemon that starts at boot and runs as a
-//! dedicated hidden account (section 7).
+//! `netprobe install` / `uninstall` on macOS: a LaunchDaemon that starts at boot and runs
+//! as a dedicated hidden account (section 7).
 
 use std::ffi::CString;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, bail};
 use netprobe_core::Config;
 
-use crate::paths::{BIN_PATH, CONFIG_FILE, LABEL, LOG_DIR, PLIST_PATH, SERVICE_USER, SYSTEM_DIR};
+use crate::paths::{CONFIG_FILE, LABEL, PLIST_PATH, SERVICE_USER, bin_path, log_dir, system_dir};
 
-const PLIST: &str = include_str!("../../../packaging/macos/com.netprobe.agent.plist");
+const PLIST: &str = include_str!("../../../../packaging/macos/com.netprobe.agent.plist");
 
 pub fn install() -> anyhow::Result<()> {
     ensure_root()?;
 
     let exe = std::env::current_exe()?.canonicalize()?;
-    if exe != Path::new(BIN_PATH) {
+    let bin = bin_path();
+    if exe != bin {
         std::fs::create_dir_all("/usr/local/bin")?;
         // copy then rename, so a running copy is replaced atomically
-        let tmp = format!("{BIN_PATH}.new");
-        std::fs::copy(&exe, &tmp).with_context(|| format!("copy {} to {tmp}", exe.display()))?;
+        let tmp = bin.with_extension("new");
+        std::fs::copy(&exe, &tmp).with_context(|| format!("copy {} to {}", exe.display(), tmp.display()))?;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-        std::fs::rename(&tmp, BIN_PATH)?;
-        println!("installed {BIN_PATH}");
+        std::fs::rename(&tmp, &bin)?;
+        println!("installed {}", bin.display());
     }
 
     let (uid, gid) = ensure_service_account()?;
 
-    for dir in [SYSTEM_DIR, LOG_DIR] {
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
-        chown(dir, uid, gid)?;
+    for dir in [system_dir(), log_dir()] {
+        std::fs::create_dir_all(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+        chown(&dir, uid, gid)?;
     }
-    let config = Path::new(SYSTEM_DIR).join(CONFIG_FILE);
+    let config = system_dir().join(CONFIG_FILE);
     if !config.exists() {
         // owned by root: the service can read its config but not change it
         std::fs::write(&config, Config::default_toml())?;
-        chown(&config.to_string_lossy(), 0, 0)?;
+        chown(&config, 0, 0)?;
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644))?;
         println!("wrote default config {}", config.display());
     }
@@ -47,14 +49,14 @@ pub fn install() -> anyhow::Result<()> {
         let _ = launchctl(&["bootout", &format!("system/{LABEL}")]);
     }
     std::fs::write(PLIST_PATH, PLIST)?;
-    chown(PLIST_PATH, 0, 0)?;
+    chown(Path::new(PLIST_PATH), 0, 0)?;
     std::fs::set_permissions(PLIST_PATH, std::fs::Permissions::from_mode(0o644))?;
     launchctl(&["enable", &format!("system/{LABEL}")])?;
     launchctl(&["bootstrap", "system", PLIST_PATH])?;
 
     println!("netprobe is installed and starts with every boot.");
     println!("  status:  netprobe status");
-    println!("  logs:    tail -f {LOG_DIR}/netprobe.log");
+    println!("  logs:    tail -f {}/netprobe.log", log_dir().display());
     println!("  config:  {} (then: sudo launchctl kickstart -k system/{LABEL})", config.display());
     Ok(())
 }
@@ -65,20 +67,22 @@ pub fn uninstall(purge: bool) -> anyhow::Result<()> {
         launchctl(&["bootout", &format!("system/{LABEL}")])?;
         println!("stopped the service");
     }
-    for path in [PLIST_PATH, BIN_PATH] {
-        if Path::new(path).exists() {
-            std::fs::remove_file(path)?;
-            println!("removed {path}");
+    for path in [Path::new(PLIST_PATH).to_path_buf(), bin_path()] {
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+            println!("removed {}", path.display());
         }
     }
-    if Path::new(LOG_DIR).exists() {
-        std::fs::remove_dir_all(LOG_DIR)?;
-        println!("removed {LOG_DIR}");
+    let logs = log_dir();
+    if logs.exists() {
+        std::fs::remove_dir_all(&logs)?;
+        println!("removed {}", logs.display());
     }
+    let data = system_dir();
     if purge {
-        if Path::new(SYSTEM_DIR).exists() {
-            std::fs::remove_dir_all(SYSTEM_DIR)?;
-            println!("removed {SYSTEM_DIR}");
+        if data.exists() {
+            std::fs::remove_dir_all(&data)?;
+            println!("removed {}", data.display());
         }
         if lookup_user(SERVICE_USER).is_some() {
             dscl(&["-delete", &format!("/Users/{SERVICE_USER}")])?;
@@ -88,7 +92,7 @@ pub fn uninstall(purge: bool) -> anyhow::Result<()> {
         }
         println!("removed the {SERVICE_USER} account");
     } else {
-        println!("kept measurements in {SYSTEM_DIR} (use --purge to delete them)");
+        println!("kept measurements in {} (use --purge to delete them)", data.display());
     }
     Ok(())
 }
@@ -171,7 +175,7 @@ fn ensure_service_account() -> anyhow::Result<(u32, u32)> {
     Ok((id, gid))
 }
 
-pub(crate) fn lookup_user(name: &str) -> Option<(u32, u32)> {
+fn lookup_user(name: &str) -> Option<(u32, u32)> {
     let c = CString::new(name).ok()?;
     let pw = unsafe { libc::getpwnam(c.as_ptr()) };
     if pw.is_null() {
@@ -186,8 +190,25 @@ fn lookup_group(name: &str) -> Option<u32> {
     if gr.is_null() { None } else { unsafe { Some((*gr).gr_gid) } }
 }
 
-pub(crate) fn chown(path: &str, uid: u32, gid: u32) -> anyhow::Result<()> {
-    std::os::unix::fs::chown(path, Some(uid), Some(gid)).with_context(|| format!("chown {path}"))
+fn chown(path: &Path, uid: u32, gid: u32) -> anyhow::Result<()> {
+    std::os::unix::fs::chown(path, Some(uid), Some(gid)).with_context(|| format!("chown {}", path.display()))
+}
+
+/// Writes the upload token to `path` (a temporary name), readable only by the service account.
+pub(crate) fn write_token(path: &Path, token: &str) -> anyhow::Result<()> {
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        writeln!(f, "{token}")?;
+    }
+    if let Some((uid, gid)) = lookup_user(SERVICE_USER) {
+        chown(path, uid, gid)?;
+    }
+    Ok(())
+}
+
+/// Creates a new file that only its owner can read (the identity and its salt).
+pub(crate) fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
 }
 
 fn dscl(args: &[&str]) -> anyhow::Result<()> {

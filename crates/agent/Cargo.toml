@@ -30,3 +30,15 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 ulid.workspace = true
 uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-service.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+]

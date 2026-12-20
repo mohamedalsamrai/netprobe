@@ -1,12 +1,21 @@
 # netprobe
 
-A Rust background service that measures network quality on a schedule and stores the results locally. This version is macOS only; other platforms come in the next phase of the plan.
+A Rust background service that measures network quality on a schedule and stores the results locally. It runs on macOS and Windows (10 version 1703 or later, and Windows Server 2019 or later).
 
 ## Build
 
 ```sh
 cargo build --release          # binary: target/release/netprobe (about 3 MB)
 cargo test                     # formula, storage and probe tests
+```
+
+For Windows, build on Windows with the MSVC toolchain (`cargo build --release` gives `target\release\netprobe.exe`), or cross-compile from macOS or Linux with MinGW:
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+sudo apt install gcc-mingw-w64-x86-64           # macOS: brew install mingw-w64
+cargo build --release --target x86_64-pc-windows-gnu
+# binary: target/x86_64-pc-windows-gnu/release/netprobe.exe (about 4 MB, needs only system DLLs)
 ```
 
 ## Usage
@@ -33,7 +42,42 @@ sudo netprobe uninstall
 sudo netprobe uninstall --purge
 ```
 
-## Files after install
+## Windows
+
+Open PowerShell with "Run as administrator" in the folder that has `netprobe.exe`:
+
+```powershell
+.\netprobe.exe once --quick          # quick check, nothing stored
+.\netprobe.exe install               # copies itself to Program Files and starts the service
+netprobe status                      # after install, from any terminal (Program Files is not on PATH: use the full path or add it)
+Restart-Service netprobe             # after editing the config
+.\netprobe.exe set-token             # paste the token, press Enter
+.\netprobe.exe uninstall             # add --purge to delete the measurements too
+```
+
+| What | Path |
+| --- | --- |
+| Binary | `C:\Program Files\netprobe\netprobe.exe` |
+| Service | `netprobe` (Services app, or `Get-Service netprobe`) |
+| Config | `C:\ProgramData\netprobe\config.toml` |
+| Database | `C:\ProgramData\netprobe\netprobe.db` |
+| Log | `C:\ProgramData\netprobe\logs\netprobe.log` |
+| iperf3 and speedtest | `C:\ProgramData\netprobe\bin\iperf3.exe`, `speedtest.exe` |
+
+The service starts with every boot and restarts 10 s after a failure. It runs as Windows' built-in `LocalService` account, the least privileged account a service can have, with its own service SID (`NT SERVICE\netprobe`). That SID is the only account besides SYSTEM and administrators that can write the data folder or read `upload-token`; everyone can read the results, so `netprobe status` works without administrator rights. The config and the `bin` folder are read-only for the service, as the root-owned config is on macOS.
+
+Put Ookla's `speedtest.exe` (from speedtest.net/apps/cli) and an `iperf3.exe` build in `C:\ProgramData\netprobe\bin`. Programs next to `netprobe.exe`, on the system PATH and in Chocolatey's `bin` folder are found too. Run `speedtest.exe` once yourself to read Ookla's terms before setting `accept_license = true`.
+
+What differs from macOS:
+
+- **Ping** uses Windows' ICMP API (`IcmpSendEcho`), which any account may use. Duplicate replies cannot be seen through it, so `duplicates` is always 0.
+- **The TCP fallback** (when ICMP gets no answer) times connections that succeed. A refused connection is left out on Windows, because Windows sends the SYN again twice after an RST and reports the refusal only after about 2 s.
+- **Upload retransmissions** come from `SIO_TCP_INFO` on our own sockets. Windows counts retransmitted bytes, not packets, so on Windows the rate is retransmitted bytes ÷ bytes sent.
+- **The system-wide retransmission rate** is available on Windows (IPv4 counters from `GetTcpStatisticsEx`, readable without administrator rights). IPv6 traffic is not included.
+- **Metered** means Windows' own setting (Settings → Network → Metered connection, or a cellular data plan), or a cellular adapter.
+- **Network id** hashes the gateway's MAC from the neighbour (ARP) table, as on macOS. The interface is reported by its Windows name, e.g. `Wi-Fi` or `Ethernet`.
+
+## Files after install (macOS)
 
 | What | Path |
 | --- | --- |
@@ -131,7 +175,7 @@ Right after the network comes up, and every `check_minutes` (60) after that, the
 
 ## Speed test rules
 
-- Postponed on metered connections (Personal Hotspot, cellular, Low Data Mode) and on battery power, with a retry every 30 minutes.
+- Postponed on metered connections (Personal Hotspot, cellular, Low Data Mode; on Windows, connections set as metered) and on battery power, with a retry every 30 minutes.
 - Capped at 300 MB per test (Cloudflare; Ookla needs that much budget left before it starts) and 4 GB per rolling 24 hours. On a capped 4G plan set `interval_hours = 3.0` and lower `daily_cap_mb`.
 - Before each speed test and iperf3 test the link is watched for 10 s (`busy_check_secs`). It counts as busy when other traffic is above 10% of the last result (`busy_threshold_pct`) and above 1 Mbps. The 1 Mbps minimum, which is also the limit when there is no earlier result, decides for results under 10 Mbps: otherwise one very slow result would flag the next test because of ordinary background traffic. A busy speed test is postponed by 10 minutes, up to 3 times; after that it runs anyway. iperf3 is never postponed, because that would move it off its slot. In both cases a test that ran on a busy link is flagged `link_busy`, so analysis can leave it out.
 - The check sees only the agent machine's own traffic, not other devices behind the same router (a phone streaming video, for example). Use a machine dedicated to measurement, on a router with no other heavy use, and list this as a limitation in the results.

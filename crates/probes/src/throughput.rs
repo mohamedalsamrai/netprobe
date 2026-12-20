@@ -7,7 +7,6 @@
 //! about one second each and the counters are read from successive responses.
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::fd::AsFd;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -362,7 +361,9 @@ async fn phase(dir: Dir, sh: &Arc<Shared>, cap: u64) -> PhaseResult {
     let socks: Vec<TcpSockStats> = results.iter().filter_map(|r| r.sock).collect();
     let sum = |f: fn(&TcpSockStats) -> u64| socks.iter().map(f).sum::<u64>() as f64;
     let retrans_pct = match dir {
-        Dir::Up => stats::ratio_pct(sum(|s| s.tx_retrans_packets), sum(|s| s.tx_packets)),
+        // Windows reports retransmitted bytes, not packets
+        Dir::Up if sum(|s| s.tx_packets) > 0.0 => stats::ratio_pct(sum(|s| s.tx_retrans_packets), sum(|s| s.tx_packets)),
+        Dir::Up => stats::ratio_pct(sum(|s| s.tx_retrans_bytes), sum(|s| s.tx_bytes)),
         Dir::Down => {
             let (mut sent, mut retrans) = (0u64, 0u64);
             for r in &results {
@@ -439,7 +440,7 @@ async fn stream_task(dir: Dir, sh: Arc<Shared>, counter: Arc<AtomicU64>, mut sto
         }
     };
     // the HTTP connection is gone, but our duplicate keeps the socket readable
-    res.sock = sh.platform.socket_tcp_stats(conn.sock.as_fd());
+    res.sock = sh.platform.socket_tcp_stats(crate::net::sock_ref(&conn.sock));
     res.l4 = l4;
     res
 }
@@ -544,6 +545,20 @@ fn mbps(bytes: u64, dur: Duration) -> f64 {
     if secs <= 0.0 { 0.0 } else { bytes as f64 * 8.0 / secs / 1e6 }
 }
 
+#[cfg(windows)]
+fn cpu_time() -> Duration {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) }.is_err() {
+        return Duration::ZERO;
+    }
+    // 100 ns units
+    let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+}
+
+#[cfg(unix)]
 fn cpu_time() -> Duration {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } != 0 {
