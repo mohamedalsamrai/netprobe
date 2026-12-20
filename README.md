@@ -71,6 +71,7 @@ Put Ookla's `speedtest.exe` (from speedtest.net/apps/cli) and an `iperf3.exe` bu
 What differs from macOS:
 
 - **Ping** uses Windows' ICMP API (`IcmpSendEcho`), which any account may use. Duplicate replies cannot be seen through it, so `duplicates` is always 0.
+- **The TCP fallback** (when ICMP gets no answer) times connections that succeed. A refused connection is left out on Windows, because Windows sends the SYN again twice after an RST and reports the refusal only after about 2 s.
 - **Upload retransmissions** come from `SIO_TCP_INFO` on our own sockets. Windows counts retransmitted bytes, not packets, so on Windows the rate is retransmitted bytes ÷ bytes sent.
 - **The system-wide retransmission rate** is available on Windows (IPv4 counters from `GetTcpStatisticsEx`, readable without administrator rights). IPv6 traffic is not included.
 - **Metered** means Windows' own setting (Settings → Network → Metered connection, or a cellular data plan), or a cellular adapter.

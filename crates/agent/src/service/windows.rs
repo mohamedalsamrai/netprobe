@@ -138,8 +138,9 @@ pub fn uninstall(purge: bool) -> anyhow::Result<()> {
     if let Some(dir) = bin.parent().filter(|d| d.exists()) {
         if same_file(&std::env::current_exe()?, &bin) {
             // a running program cannot delete itself: let cmd remove the folder once we exit
-            let script = format!("ping -n 3 127.0.0.1 >NUL & rmdir /S /Q \"{}\"", dir.display());
-            Command::new("cmd").args(["/C", &script]).creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS).spawn()?;
+            // raw_arg: cmd does not understand the \" escaping that `arg` would add
+            let script = format!("/C ping -n 3 127.0.0.1 >NUL & rmdir /S /Q \"{}\"", dir.display());
+            Command::new("cmd").raw_arg(script).creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS).spawn()?;
             println!("removing {} after this command exits", dir.display());
         } else {
             retry(|| std::fs::remove_dir_all(dir)).with_context(|| format!("remove {}", dir.display()))?;
